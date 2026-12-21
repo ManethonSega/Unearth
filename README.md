@@ -2,6 +2,13 @@
 
 [![codecov](https://codecov.io/gh/MarcelRoozekrans/Unearth/graph/badge.svg)](https://codecov.io/gh/MarcelRoozekrans/Unearth)
 
+## Xel fork status
+
+The Xel fork repairs are qualified on the [Unearth 0.4.1 repair branch](https://github.com/ManethonSega/Unearth/tree/xel/ext4-recovery-0.4.1).
+The [fork status](FORK_STATUS.md) records the findings, repairs, test evidence,
+and remaining limits. Builds of the repaired version use the [fork install guide](https://github.com/ManethonSega/Unearth/blob/3d231b3055cf9c1966da67339dbf91ff9aac27e8/README.md#install-the-unearth-fork).
+
+
 `unearth` is a dependency-light, **read-only** data-recovery and disk-forensics
 toolkit in pure Rust. It brings back deleted and lost files — by
 **filesystem-aware undelete** and by **signature carving** of 150+ formats — and
@@ -121,6 +128,9 @@ offset where they were found.
   ```
 
 ## Install
+
+> The instructions below describe upstream installation. To build the exact
+> commit tested by the Xel fork, use the [fork install guide](https://github.com/ManethonSega/Unearth/blob/3d231b3055cf9c1966da67339dbf91ff9aac27e8/README.md#install-the-unearth-fork).
 
 Pick whichever fits — no Rust toolchain is needed except for the last two.
 
