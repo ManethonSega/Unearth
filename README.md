@@ -4,8 +4,10 @@
 
 ## Xel fork status
 
-The fork’s `main` branch includes the Unearth 0.4.1 repairs, journal-based
-ext4 filename recovery, and [reference-backed ext4 text recovery](#reference-backed-ext4-recovery).
+The fork includes the Unearth 0.4.1 repairs, journal-based ext4 filename
+recovery, and [reference-backed ext4 text recovery](#reference-backed-ext4-recovery).
+[PR #6](https://github.com/ManethonSega/Unearth/pull/6) makes ext4 metadata
+candidates that depend on free data blocks [report-only by default](#review-unverified-ext4-metadata-candidates).
 See the [verified test results](FORK_STATUS.md#verification-on-main) and the
 [fork install guide](#install-the-unearth-fork).
 
@@ -101,14 +103,28 @@ the embedded volume.
 
 ### Review unverified ext4 metadata candidates
 
-Run `unearth undelete IMAGE --report metadata.json` to record the candidates.
-An `unverified` row with an empty SHA-256 field is a report-only candidate.
-To save the current bytes for inspection, rerun with
-`--export-unverified-ext4 --output ./inspection`. This opt-in also applies to
-the named pass of `unearth recover`. The MCP `undelete` tool uses the
-`export_unverified_ext4` argument. These exports still have `recovered: false`,
-and their SHA-256 identifies the bytes written. The original content remains
-unknown unless you have an independent reference.
+By default, Unearth reports ext4 metadata candidates that rely on free data
+blocks and withholds their bytes. Both intact and overwritten blocks can be
+marked free, so this also withholds intact candidates. A JSON row with
+`status: "unverified"`, `recovered: false`, and an empty `sha256` records a
+candidate without an export. Fully unwritten extents still export as logical
+zeros. For a saved ext4 partition image, use the following command.
+
+```sh
+unearth undelete ./ext4-partition.dd --offset 0 --output ./recovery --report ./metadata.json
+```
+
+To save the current bytes for inspection, explicitly enable export.
+
+```sh
+unearth undelete ./ext4-partition.dd --offset 0 --output ./inspection \
+  --report ./inspection.json --export-unverified-ext4
+```
+
+The same flag applies to the named pass of `unearth recover`. The MCP
+`undelete` tool uses the `export_unverified_ext4` argument. Exported candidates
+remain `unverified` with `recovered: false`. Their digest identifies the
+bytes written. Original content integrity still requires independent evidence.
 
 ### Reference-backed ext4 recovery
 
@@ -143,7 +159,18 @@ In the JSON report, these exports are `method: "content-correlated"`,
 bytes match the reference. The deletion history and original block location
 remain unknown.
 
-[Verified results](FORK_STATUS.md#verification-on-main) · [Fixture instructions](tests/xel/README.md#independent-content-correlation-benchmark)
+The NIST image preserves the deleted name `Botein.txt`. Its live inode and
+sole journal copy have zero length and no extent map, so metadata alone
+still cannot recover it. The example uses an independent reference and
+returned the exact 712 bytes without modifying the image.
+
+On [`a8e0858`](https://github.com/ManethonSega/Unearth/commit/a8e08581c069f35e4e2e3456d4f5be590b5c37df), [full CI](https://github.com/ManethonSega/Unearth/actions/runs/50896526778)
+passed 555 tests. The [ext4 suite](https://github.com/ManethonSega/Unearth/actions/runs/50896526773)
+passed 11 journal cases, 10 generated-image cases, and three NIST negative
+controls. The original benchmark’s overwrite gate passed. Its metadata-only
+positive gate remains unmet.
+
+[Detailed results](FORK_STATUS.md#verification-on-main) · [Fixture instructions](tests/xel/README.md#independent-content-correlation-benchmark)
 
 ### `scan` — signature-based file carving
 
