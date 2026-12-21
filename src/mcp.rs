@@ -701,12 +701,10 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
             let dry_run = arg_bool("dry_run").unwrap_or(false);
             let include_files = arg_bool("include_files").unwrap_or(true);
             let resume = arg_bool("resume").unwrap_or(false);
-            // A checkpoint file enables resume; default it next to the output.
-            let checkpoint: Option<String> = args
+            let checkpoint = args
                 .and_then(|a| a.get("checkpoint"))
                 .and_then(|v| v.as_str())
-                .map(String::from)
-                .or_else(|| Some(format!("{output_dir}.checkpoint")));
+                .map(String::from);
             // Runtime-injected custom carvers, parsed up front so a malformed
             // spec is reported synchronously rather than failing the background
             // job. Empty when the argument is absent.
@@ -719,6 +717,10 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                 let source = open(&source_path)?;
                 let mut active = signatures::select(&types).map_err(|e| e.to_string())?;
                 active.extend(custom.iter().copied());
+                let checkpoint = checkpoint.or_else(|| {
+                    let resumable = source.file().metadata().is_ok_and(|meta| meta.is_file());
+                    (resume || (!dry_run && resumable)).then(|| format!("{output_dir}.checkpoint"))
+                });
                 let opts = carver::CarveOptions {
                     output_dir: output_dir.clone().into(),
                     start: 0,

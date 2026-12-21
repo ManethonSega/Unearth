@@ -4,11 +4,11 @@
 //! issue positioned reads, so running the tool against a live device cannot
 //! modify it.
 
-use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 /// A read-only handle to a block device or disk image.
 pub struct Source {
@@ -18,6 +18,24 @@ pub struct Source {
 }
 
 impl Source {
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Reject a destination that resolves to the already-open source.
+    pub fn check_output_path(&self, path: &Path) -> Result<()> {
+        if let Some(target) = existing_file(path)? {
+            reject_alias(&self.file, &target)?;
+        }
+        Ok(())
+    }
+
+    /// Publish output metadata without truncating any existing file.
+    pub fn write_sidecar(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.check_output_path(path)?;
+        replace_checkpoint(path, bytes)
+    }
+
     /// Open `path` read-only and determine its size.
     ///
     /// Works for both regular image files and block devices. Block devices
@@ -87,4 +105,112 @@ impl Source {
             Ok(total)
         }
     }
+}
+
+pub(crate) fn existing_file(path: &Path) -> Result<Option<File>> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(
+            File::open(path).with_context(|| format!("checking {}", path.display()))?,
+        )),
+        Ok(_) => bail!(
+            "output path must refer to a regular file: {}",
+            path.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("checking {}", path.display())),
+    }
+}
+
+pub(crate) fn reject_alias(first: &File, second: &File) -> Result<()> {
+    let a = first.metadata()?;
+    let b = second.metadata()?;
+    // Alternate Unix device nodes for the same underlying disk can have
+    // different filesystem inode numbers.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if a.file_type().is_block_device()
+            && b.file_type().is_block_device()
+            && a.rdev() == b.rdev()
+        {
+            bail!("source and destination identify the same device");
+        }
+    }
+    if b.is_file()
+        && a.is_file()
+        && same_file::Handle::from_file(first.try_clone()?)?
+            == same_file::Handle::from_file(second.try_clone()?)?
+    {
+        bail!("source and destination identify the same file");
+    }
+    Ok(())
+}
+
+/// Reject duplicate destinations, including two spellings of a new path.
+pub fn check_distinct_paths(first: &Path, second: &Path) -> Result<()> {
+    if first == second {
+        bail!("output paths identify the same file");
+    }
+    let normalized = |path: &Path| {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        Some(
+            fs::canonicalize(parent.unwrap_or_else(|| Path::new(".")))
+                .ok()?
+                .join(path.file_name()?),
+        )
+    };
+    if let (Some(a), Some(b)) = (normalized(first), normalized(second)) {
+        if a == b {
+            bail!("output paths identify the same file");
+        }
+    }
+    if let (Some(a), Some(b)) = (existing_file(first)?, existing_file(second)?) {
+        reject_alias(&a, &b)?;
+    }
+    Ok(())
+}
+
+/// A persistent filesystem stamp for automatic resume. Device nodes cannot
+/// establish media identity and are deliberately ineligible.
+pub(crate) fn file_stamp(file: &File) -> Result<String> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("safe resume requires a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        use std::time::UNIX_EPOCH;
+        let created = meta.created()?.duration_since(UNIX_EPOCH)?.as_nanos();
+        let modified = meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos();
+        Ok(format!("{}:{}:{}", meta.len(), created, modified))
+    }
+}
+
+/// Replace a checkpoint atomically after its contents are durable.
+pub(crate) fn replace_checkpoint(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
 }

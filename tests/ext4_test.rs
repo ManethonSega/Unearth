@@ -230,3 +230,50 @@ fn recovers_deleted_ext4_files() {
         applog
     );
 }
+
+#[test]
+fn unwritten_extents_export_logical_zeros() {
+    let mut img = vec![0u8; TOTAL_BLOCKS * BS];
+    write_superblock(&mut img);
+    write_gdt(&mut img);
+    write_inode(&mut img, 2, 0x41ED, 2, 0, BS as u32, ROOT_DIR_BLOCK as u32);
+    write_inode(
+        &mut img,
+        11,
+        0x81A4,
+        0,
+        1,
+        (2 * BS) as u32,
+        PHOTO_BLOCK as u32,
+    );
+    let extent_root = inode_offset(11) + 0x28;
+    img[extent_root + 2..extent_root + 4].copy_from_slice(&2u16.to_le_bytes());
+    let second = extent_root + 24;
+    img[second..second + 4].copy_from_slice(&1u32.to_le_bytes());
+    img[second + 4..second + 6].copy_from_slice(&0x8001u16.to_le_bytes());
+    img[second + 8..second + 12].copy_from_slice(&(APPLOG_BLOCK as u32).to_le_bytes());
+    img[PHOTO_BLOCK * BS..(PHOTO_BLOCK + 1) * BS].fill(b'A');
+    img[APPLOG_BLOCK * BS..(APPLOG_BLOCK + 1) * BS].fill(b'B');
+    write_dirent(&mut img, ROOT_DIR_BLOCK, 0, 2, 12, ".", 2);
+    write_dirent(&mut img, ROOT_DIR_BLOCK, 12, 2, (BS - 12) as u16, "..", 2);
+    write_dirent(&mut img, ROOT_DIR_BLOCK, 24, 11, 20, "sparse.bin", 1);
+
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, initialized) in [("mixed", true), ("unwritten", false)] {
+        if !initialized {
+            img[extent_root + 16..extent_root + 18].copy_from_slice(&0x8001u16.to_le_bytes());
+        }
+        let input = tmp.path().join(format!("{name}.img"));
+        let out = tmp.path().join(name);
+        std::fs::write(&input, &img).unwrap();
+        let source = Source::open(&input).unwrap();
+        let volume = ext4::Volume::parse(&source, 0).unwrap();
+        let stats = volume
+            .recover_deleted(&source, &out, &recover::RecoverOptions::default())
+            .unwrap();
+        assert_eq!((stats.recovered, stats.unverified), (0, 1));
+        let data = std::fs::read(out.join("sparse.bin")).unwrap();
+        assert_eq!(&data[BS..], &[0; BS]);
+        assert_eq!(&data[..BS], &[if initialized { b'A' } else { 0 }; BS]);
+    }
+}

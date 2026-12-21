@@ -32,6 +32,29 @@ use crate::{
     udf, ufs, xfs,
 };
 
+/// Publish a complete, synced extraction at its actual non-colliding path.
+pub(crate) fn publish_file(
+    mut writer: crate::hash::HashingWriter<tempfile::NamedTempFile>,
+    expected: u64,
+    out_dir: &Path,
+    target: &Path,
+    times: (Option<SystemTime>, Option<SystemTime>),
+) -> Result<(PathBuf, [u8; 32])> {
+    use std::io::Write;
+    writer.flush()?;
+    let (temporary, digest) = writer.into_parts();
+    if temporary.as_file().metadata()?.len() != expected {
+        bail!("source ended before the deleted file was complete");
+    }
+    crate::times::apply(temporary.as_file(), times.0, times.1);
+    temporary.as_file().sync_all()?;
+    let path = target.strip_prefix(out_dir)?.to_path_buf();
+    temporary
+        .persist_noclobber(target)
+        .map_err(|error| error.error)?;
+    Ok((path, digest))
+}
+
 /// Options controlling a recovery run.
 #[derive(Clone, Default)]
 pub struct RecoverOptions {
@@ -72,8 +95,8 @@ impl RecoverOptions {
         }
         match mtime {
             Some(t) => {
-                self.modified_after.map_or(true, |a| t >= a)
-                    && self.modified_before.map_or(true, |b| t <= b)
+                self.modified_after.is_none_or(|a| t >= a)
+                    && self.modified_before.is_none_or(|b| t <= b)
             }
             None => true,
         }
@@ -81,7 +104,7 @@ impl RecoverOptions {
 
     /// Whether a file of `size` bytes falls within the configured size window.
     pub fn size_ok(&self, size: u64) -> bool {
-        size >= self.min_size && self.max_size.map_or(true, |max| size <= max)
+        size >= self.min_size && self.max_size.is_none_or(|max| size <= max)
     }
 }
 

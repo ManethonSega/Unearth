@@ -787,6 +787,17 @@ fn merge_carve_stats(into: &mut carver::CarveStats, from: carver::CarveStats) {
     into.files.extend(from.files);
 }
 
+fn check_sidecars(source: &Source, paths: &[Option<&std::path::Path>]) -> Result<()> {
+    for (index, path) in paths.iter().enumerate() {
+        let Some(path) = path else { continue };
+        source.check_output_path(path)?;
+        for other in paths[..index].iter().flatten() {
+            unearth::source::check_distinct_paths(path, other)?;
+        }
+    }
+    Ok(())
+}
+
 fn scan(args: ScanArgs) -> Result<()> {
     let started = std::time::Instant::now();
     if args.unallocated && args.resume {
@@ -816,6 +827,14 @@ fn scan(args: ScanArgs) -> Result<()> {
             None
         }
     });
+    check_sidecars(
+        &source,
+        &[
+            checkpoint.as_deref(),
+            args.report.as_deref(),
+            args.summary.as_deref(),
+        ],
+    )?;
 
     let opts = CarveOptions {
         output_dir: args.output,
@@ -931,7 +950,7 @@ fn scan(args: ScanArgs) -> Result<()> {
         );
     }
     if let Some(report_path) = &args.report {
-        write_carve_report(report_path, &stats.files)?;
+        write_carve_report(&source, report_path, &stats.files)?;
         eprintln!("Report written to {}", report_path.display());
     }
     if stats.duplicates > 0 {
@@ -972,7 +991,7 @@ fn scan(args: ScanArgs) -> Result<()> {
             ("elapsed_ms", Sv::N(started.elapsed().as_millis() as u64)),
             ("timestamp_unix", Sv::N(unix_now())),
         ];
-        write_summary(summary_path, &fields)?;
+        write_summary(&source, summary_path, &fields)?;
         eprintln!("Summary written to {}", summary_path.display());
     }
     Ok(())
@@ -981,6 +1000,7 @@ fn scan(args: ScanArgs) -> Result<()> {
 fn undelete(args: UndeleteArgs) -> Result<()> {
     let started = std::time::Instant::now();
     let source = Source::open(&args.source)?;
+    check_sidecars(&source, &[args.report.as_deref(), args.summary.as_deref()])?;
     eprintln!(
         "Source: {} ({})",
         args.source.display(),
@@ -1059,7 +1079,7 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
     }
 
     if let Some(report_path) = &args.report {
-        write_report(report_path, &report_rows)?;
+        write_report(&source, report_path, &report_rows)?;
         eprintln!("Report written to {}", report_path.display());
     }
 
@@ -1093,7 +1113,7 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
             ("elapsed_ms", Sv::N(started.elapsed().as_millis() as u64)),
             ("timestamp_unix", Sv::N(unix_now())),
         ];
-        write_summary(summary_path, &fields)?;
+        write_summary(&source, summary_path, &fields)?;
         eprintln!("Summary written to {}", summary_path.display());
     }
     Ok(())
@@ -1106,6 +1126,7 @@ fn recover_all(args: RecoverArgs) -> Result<()> {
 
     let started = std::time::Instant::now();
     let source = Source::open(&args.source)?;
+    check_sidecars(&source, &[args.report.as_deref(), args.summary.as_deref()])?;
     eprintln!(
         "Source: {} ({})",
         args.source.display(),
@@ -1311,7 +1332,7 @@ fn recover_all(args: RecoverArgs) -> Result<()> {
     }
 
     if let Some(report_path) = &args.report {
-        write_recover_report(report_path, &report_rows)?;
+        write_recover_report(&source, report_path, &report_rows)?;
         eprintln!("Report written to {}", report_path.display());
     }
     if let Some(summary_path) = &args.summary {
@@ -1330,7 +1351,7 @@ fn recover_all(args: RecoverArgs) -> Result<()> {
             ("elapsed_ms", Sv::N(started.elapsed().as_millis() as u64)),
             ("timestamp_unix", Sv::N(unix_now())),
         ];
-        write_summary(summary_path, &fields)?;
+        write_summary(&source, summary_path, &fields)?;
         eprintln!("Summary written to {}", summary_path.display());
     }
     Ok(())
@@ -1341,6 +1362,7 @@ fn recover_all(args: RecoverArgs) -> Result<()> {
 /// (`named`) or carving (`carved`), its path relative to the output directory,
 /// its size, and its SHA-256 — so `verify --base <OUTPUT>` can re-check it.
 fn write_recover_report(
+    source: &Source,
     path: &std::path::Path,
     rows: &[(&str, String, u64, String)],
 ) -> Result<()> {
@@ -1369,7 +1391,8 @@ fn write_recover_report(
             out.push_str(&format!("{},{},{},{}\n", kind, csv_escape(p), size, sha));
         }
     }
-    std::fs::write(path, out)
+    source
+        .write_sidecar(path, out.as_bytes())
         .map_err(|e| anyhow::anyhow!("writing report {}: {e}", path.display()))?;
     Ok(())
 }
@@ -1397,6 +1420,10 @@ fn image(args: ImageArgs) -> Result<()> {
             None
         }
     });
+    check_sidecars(
+        &source,
+        &[Some(&args.output), map.as_deref(), args.summary.as_deref()],
+    )?;
 
     let opts = ImageOptions {
         output: args.output.clone(),
@@ -1459,6 +1486,10 @@ fn image(args: ImageArgs) -> Result<()> {
     };
 
     if let Some(summary_path) = &args.summary {
+        check_sidecars(
+            &source,
+            &[Some(&args.output), opts.map.as_deref(), Some(summary_path)],
+        )?;
         let fields = [
             ("command", Sv::S("image".into())),
             ("sha256", Sv::S(image_hash.clone().unwrap_or_default())),
@@ -1480,7 +1511,7 @@ fn image(args: ImageArgs) -> Result<()> {
             ("elapsed_ms", Sv::N(started.elapsed().as_millis() as u64)),
             ("timestamp_unix", Sv::N(unix_now())),
         ];
-        write_summary(summary_path, &fields)?;
+        write_summary(&source, summary_path, &fields)?;
         eprintln!("Summary written to {}", summary_path.display());
     }
 
@@ -1528,7 +1559,7 @@ enum Sv {
 }
 
 /// Write a run summary as JSON (when the path ends in `.json`) or plain text.
-fn write_summary(path: &std::path::Path, fields: &[(&str, Sv)]) -> Result<()> {
+fn write_summary(source: &Source, path: &std::path::Path, fields: &[(&str, Sv)]) -> Result<()> {
     let is_json = path
         .extension()
         .map(|e| e.eq_ignore_ascii_case("json"))
@@ -1572,7 +1603,8 @@ fn write_summary(path: &std::path::Path, fields: &[(&str, Sv)]) -> Result<()> {
             }
         }
     }
-    std::fs::write(path, out)
+    source
+        .write_sidecar(path, out.as_bytes())
         .map_err(|e| anyhow::anyhow!("writing summary {}: {e}", path.display()))?;
     Ok(())
 }
@@ -1587,7 +1619,7 @@ struct UndeleteReportRow {
 }
 
 /// Report the extraction status separately from the digest of the emitted bytes.
-fn write_report(path: &std::path::Path, rows: &[UndeleteReportRow]) -> Result<()> {
+fn write_report(source: &Source, path: &std::path::Path, rows: &[UndeleteReportRow]) -> Result<()> {
     let is_json = path
         .extension()
         .map(|e| e.eq_ignore_ascii_case("json"))
@@ -1625,7 +1657,8 @@ fn write_report(path: &std::path::Path, rows: &[UndeleteReportRow]) -> Result<()
             ));
         }
     }
-    std::fs::write(path, out)
+    source
+        .write_sidecar(path, out.as_bytes())
         .map_err(|e| anyhow::anyhow!("writing report {}: {e}", path.display()))?;
     Ok(())
 }
@@ -1633,7 +1666,11 @@ fn write_report(path: &std::path::Path, rows: &[UndeleteReportRow]) -> Result<()
 /// Write a carve manifest as CSV, or JSON when the path ends in `.json`. Each
 /// row records the output filename, type, source offset, size, and the SHA-256
 /// of the carved bytes — so the report is a verifiable record of the run.
-fn write_carve_report(path: &std::path::Path, files: &[carver::CarvedFile]) -> Result<()> {
+fn write_carve_report(
+    source: &Source,
+    path: &std::path::Path,
+    files: &[carver::CarvedFile],
+) -> Result<()> {
     let is_json = path
         .extension()
         .map(|e| e.eq_ignore_ascii_case("json"))
@@ -1667,7 +1704,8 @@ fn write_carve_report(path: &std::path::Path, files: &[carver::CarvedFile]) -> R
             ));
         }
     }
-    std::fs::write(path, out)
+    source
+        .write_sidecar(path, out.as_bytes())
         .map_err(|e| anyhow::anyhow!("writing report {}: {e}", path.display()))?;
     Ok(())
 }

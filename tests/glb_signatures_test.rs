@@ -23,7 +23,7 @@ fn filler(seed: u64, n: usize) -> Vec<u8> {
 /// A glB with a JSON chunk and a BIN chunk (both 4-byte-aligned), with the
 /// total length filled into the header at offset 8.
 fn make_glb(json: &[u8], bin: &[u8]) -> Vec<u8> {
-    assert!(json.len() % 4 == 0 && bin.len() % 4 == 0);
+    assert!(json.len().is_multiple_of(4) && bin.len().is_multiple_of(4));
     let mut v = Vec::new();
     v.extend_from_slice(b"glTF");
     v.extend_from_slice(&2u32.to_le_bytes()); // version

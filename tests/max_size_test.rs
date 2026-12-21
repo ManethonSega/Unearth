@@ -23,7 +23,7 @@ fn make_png(extra: usize) -> Vec<u8> {
                                         // An IDAT chunk carrying `extra` payload bytes, to control the size.
     v.extend_from_slice(&(extra as u32).to_be_bytes());
     v.extend_from_slice(b"IDAT");
-    v.extend(std::iter::repeat(0u8).take(extra));
+    v.extend(std::iter::repeat_n(0u8, extra));
     v.extend_from_slice(&[0, 0, 0, 0]); // CRC
                                         // IEND trailer.
     v.extend_from_slice(&0u32.to_be_bytes());

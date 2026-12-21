@@ -118,48 +118,26 @@ offset where they were found.
   unearth scan card.img -o recovered
   ```
 
-## Install
+## Install the Unearth fork
 
-Pick whichever fits — no Rust toolchain is needed except for the last two.
-
-**Install script** (Linux/macOS — downloads the prebuilt binary):
+Build the checked-out revision with Rust 1.89 or newer:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/MarcelRoozekrans/unearth/main/install.sh | sh
+cargo build --locked --release
 ```
 
-Installs to `~/.local/bin` by default (override with `UNEARTH_BIN_DIR`; pin a
-version with `UNEARTH_VERSION=v0.4.0`).
-
-**Prebuilt binaries** — Linux (glibc and static musl), macOS (Intel and Apple
-Silicon), and Windows are attached to each
-[GitHub Release](https://github.com/MarcelRoozekrans/unearth/releases),
-built automatically when a `v*` tag is pushed.
-
-**[cargo-binstall](https://github.com/cargo-bins/cargo-binstall)** (fetches the
-prebuilt binary, no compile):
+On Linux and macOS, the installer builds the fork's repair branch and places the
+binary in `~/.local/bin`. Set `UNEARTH_BIN_DIR` to choose another directory or
+`UNEARTH_REF` to pin a fork commit.
 
 ```sh
-cargo binstall unearth
+sh install.sh
 ```
 
-**From crates.io** (compiles; requires a Rust toolchain, 1.75+):
-
-```sh
-cargo install unearth
-```
-
-**From source:**
-
-```sh
-cargo build --release   # binary at target/release/unearth
-```
-
-See [CHANGELOG.md](CHANGELOG.md) for the version history.
-
-> **Prefer a deliberate install for a disk-recovery tool.** These paths install
-> the binary once, so you know exactly what's reading your devices — rather than
-> fetching-and-running it on the fly. All access is read-only on the source.
+Set `UNEARTH_VERSION` to download an explicit
+[release from this fork](https://github.com/ManethonSega/Unearth/releases)
+if a corresponding binary has been published. The project's crates.io package
+is published by upstream.
 
 ## Usage
 
@@ -282,7 +260,7 @@ release binary somewhere on `PATH`) — the plugin launches it, it doesn't bundl
 it. Then, in Claude Code:
 
 ```
-/plugin marketplace add marcelroozekrans/unearth
+/plugin marketplace add ./
 /plugin install unearth@unearth-tools
 ```
 
@@ -317,15 +295,15 @@ fail are left as zero-filled holes and reported (and the command exits non-zero
 so the partial image is obvious). Zero runs are skipped, so an image of a
 mostly-empty drive stays small on a filesystem that supports sparse files.
 
-Imaging a large drive can take hours. Pass `--map` to checkpoint progress (the
-high-water mark and any unreadable regions) to a small text file as the copy
-runs; if it is interrupted, `--resume` continues from where it left off instead
-of starting over:
+Use `--map` to record durable progress and unreadable regions. Automatic resume
+requires an unchanged regular-file source, the saved output and a v2 map with
+the same byte range. The map for raw devices can still be used to inspect
+progress. A legacy map or a file changed after the last committed checkpoint
+requires a fresh copy. A rejected resume preserves the existing files.
 
 ```sh
-sudo unearth image /dev/sdb card.img --map card.map
-# interrupted? pick up where it stopped:
-sudo unearth image /dev/sdb card.img --map card.map --resume
+unearth image card.img copy.img --map copy.map
+unearth image card.img copy.img --map copy.map --resume
 ```
 
 A failing drive often returns data on a later attempt. `--retry-bad <N>` makes
@@ -730,15 +708,13 @@ files — less noise and a faster scan. It reads the filesystem's allocation map
 (FAT, exFAT, ext2/3/4, NTFS, HFS+); when no map is available it carves the whole
 source and says so. It cannot be combined with `--resume`.
 
-Carving a whole drive can take a long time. Pass `--checkpoint` to record the
-scan position and recovered-file tally to a small file as it runs; if the scan
-is interrupted, `--resume` continues from where it stopped (reusing the prior
-run's tally and dedup set) instead of rescanning from the start:
+To resume carving, use a v2 checkpoint with an unchanged regular-file source,
+the same output directory and scan options, and intact previously exported
+files. Unearth validates the checkpoint and exports before skipping bytes.
 
 ```sh
-unearth scan /dev/sdb -o recovered --checkpoint scan.ckpt
-# interrupted? continue where it left off:
-unearth scan /dev/sdb -o recovered --checkpoint scan.ckpt --resume
+unearth scan card.img -o recovered --checkpoint scan.ckpt
+unearth scan card.img -o recovered --checkpoint scan.ckpt --resume
 ```
 
 The `--report` manifest lists one row per carved file: output name, type,

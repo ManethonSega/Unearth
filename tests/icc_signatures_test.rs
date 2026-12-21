@@ -25,7 +25,7 @@ fn filler(seed: u64, n: usize) -> Vec<u8> {
 /// 128-byte header whose first u32 (big-endian) is the total size and whose
 /// offset-36 signature is `acsp`, followed by filler.
 fn make_icc(size: usize) -> Vec<u8> {
-    assert!(size >= 128 && size % 4 == 0);
+    assert!(size >= 128 && size.is_multiple_of(4));
     let mut v = filler(3, size);
     v[0..4].copy_from_slice(&(size as u32).to_be_bytes()); // profile size (BE)
     v[36..40].copy_from_slice(b"acsp"); // profile file signature

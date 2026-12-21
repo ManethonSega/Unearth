@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-use crate::hash;
+use crate::hash::HashingWriter;
 use crate::recover::{RecoverOptions, RecoverStats};
 use crate::source::Source;
 
@@ -490,6 +490,11 @@ impl Volume {
         let mut directories = journal_names::DirectoryBlocks::default();
         self.walk(src, &mut found, &mut directories)?;
 
+        let historical = journal_names::find(self, src, &directories).unwrap_or_default();
+        for ino in historical.keys() {
+            found.remove(ino);
+        }
+
         // Journaled copies of inode-table blocks let us recover files whose live
         // inode had its extent tree zeroed on deletion. Best effort: an empty
         // map just means we rely on the live inode.
@@ -498,11 +503,10 @@ impl Volume {
         } else {
             self.build_journal_map(src).unwrap_or_default()
         };
-        let historical = journal_names::find(self, src, &directories, &found).unwrap_or_default();
         let candidates = found
             .into_iter()
             .map(|(ino, path)| (path, self.choose_inode(src, &journal, ino)))
-            .chain(historical);
+            .chain(historical.into_values().flatten());
 
         let mut stats = RecoverStats::default();
         let volume_bytes = self.total_blocks.saturating_mul(self.block_size);
@@ -537,7 +541,10 @@ impl Volume {
                     continue;
                 }
             };
-            if is_ext4 && !self.candidate_blocks_are_free(src, &blocks) {
+            if is_ext4
+                && !blocks.entirely_unwritten
+                && !self.candidate_blocks_are_free(src, &blocks.physical)
+            {
                 stats.record_skipped(rel, size);
                 continue;
             }
@@ -549,7 +556,7 @@ impl Volume {
                 }
                 continue;
             }
-            match self.write_file(src, out_dir, &rel, &inode, size, &blocks) {
+            match self.write_file(src, out_dir, &rel, &inode, size, &blocks.physical) {
                 Ok((path, digest)) if is_ext4 => stats.record_unverified(path, size, Some(digest)),
                 Ok((path, digest)) => stats.record_recovered(path, size, Some(digest)),
                 _ => stats.record_skipped(rel, size),
@@ -621,7 +628,7 @@ impl Volume {
         if count == 0 || !inode_has_blockmap(&inode) {
             return Ok(Vec::new());
         }
-        self.map_blocks(src, &inode, count)
+        Ok(self.map_blocks(src, &inode, count)?.physical)
     }
 
     /// Block ranges (start, count) covering every group's inode table.
@@ -722,14 +729,20 @@ impl Volume {
                 Ok(blocks) => blocks,
                 Err(_) => continue,
             };
-            let data = match self.read_mapped_data(src, size, &blocks) {
+            let data = match self.read_mapped_data(src, size, &blocks.physical) {
                 Ok(d) => d,
                 Err(_) => continue,
             };
             if let Some(seed) = self.directory_checksum_seed {
                 let seed = journal_names::crc32c(seed, &dir_ino.to_le_bytes());
                 let seed = journal_names::crc32c(seed, &inode_generation(&inode).to_le_bytes());
-                directories.insert_leaves(&path, seed, &blocks, &data, self.block_size as usize);
+                directories.insert_leaves(
+                    &path,
+                    seed,
+                    &blocks.physical,
+                    &data,
+                    self.block_size as usize,
+                );
             }
 
             for entry in self.parse_dir_block(&data) {
@@ -743,7 +756,7 @@ impl Volume {
                 let mode = inode_mode(&child);
                 let deleted = inode_links(&child) == 0 || inode_dtime(&child) != 0;
 
-                if mode & MODE_FMT == MODE_DIR && !deleted {
+                if entry.live && mode & MODE_FMT == MODE_DIR && !deleted {
                     if depth < MAX_DIR_DEPTH {
                         stack.push((
                             entry.ino,
@@ -800,7 +813,11 @@ impl Volume {
 
             if ino != 0 && name_len > 0 && pos + 8 + name_len <= limit {
                 let name = String::from_utf8_lossy(&data[pos + 8..pos + 8 + name_len]).to_string();
-                out.push(DirEntry { ino, name });
+                out.push(DirEntry {
+                    ino,
+                    name,
+                    live: first,
+                });
             }
 
             // Minimum ext directory record sizes are aligned to four bytes.
@@ -888,25 +905,42 @@ impl Volume {
     }
 
     /// Map logical blocks 0..num_blocks to physical block numbers (0 = hole).
-    fn map_blocks(&self, src: &Source, inode: &[u8], num_blocks: u64) -> Result<Vec<u64>> {
+    fn map_blocks(&self, src: &Source, inode: &[u8], num_blocks: u64) -> Result<BlockMap> {
         let flags = inode_flags(inode);
         let i_block = &inode[0x28..0x28 + 60];
 
         if flags & FLAG_EXTENTS != 0 {
-            let mut map: BTreeMap<u32, (u64, u32)> = BTreeMap::new();
+            let mut map = BTreeMap::new();
             self.collect_extents(src, i_block, &mut map, 0)?;
-            let mut out = vec![0u64; num_blocks as usize];
-            for (logical, (phys, len)) in map {
-                for k in 0..len as u64 {
-                    let l = logical as u64 + k;
-                    if l < num_blocks {
-                        out[l as usize] = phys + k;
+            let mut physical = vec![0u64; num_blocks as usize];
+            let mut cursor = 0;
+            let mut entirely_unwritten = true;
+            for (logical, (block, len, unwritten)) in map {
+                let logical = u64::from(logical);
+                let end = (logical + u64::from(len)).min(num_blocks);
+                if logical >= end {
+                    continue;
+                }
+                if logical < cursor {
+                    bail!("overlapping ext4 extents");
+                }
+                entirely_unwritten &= unwritten && logical == cursor;
+                cursor = end;
+                if !unwritten {
+                    for index in logical..end {
+                        physical[index as usize] = block + index - logical;
                     }
                 }
             }
-            Ok(out)
+            Ok(BlockMap {
+                physical,
+                entirely_unwritten: entirely_unwritten && cursor == num_blocks,
+            })
         } else {
-            self.map_indirect(src, i_block, num_blocks)
+            Ok(BlockMap {
+                physical: self.map_indirect(src, i_block, num_blocks)?,
+                entirely_unwritten: false,
+            })
         }
     }
 
@@ -915,7 +949,7 @@ impl Volume {
         &self,
         src: &Source,
         node: &[u8],
-        map: &mut BTreeMap<u32, (u64, u32)>,
+        map: &mut BTreeMap<u32, (u64, u32, bool)>,
         depth_guard: usize,
     ) -> Result<()> {
         if node.len() < 12 || depth_guard > MAX_EXTENT_DEPTH {
@@ -935,14 +969,20 @@ impl Volume {
             if depth == 0 {
                 let logical = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
                 let raw_len = u16::from_le_bytes([e[4], e[5]]);
-                let len = if raw_len > 32768 {
-                    raw_len - 32768
-                } else {
-                    raw_len
-                };
+                let unwritten = raw_len > 32768;
+                let len = if unwritten { raw_len - 32768 } else { raw_len };
                 let start_hi = u16::from_le_bytes([e[6], e[7]]) as u64;
                 let start_lo = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as u64;
-                map.insert(logical, ((start_hi << 32) | start_lo, len as u32));
+                if len == 0
+                    || map
+                        .insert(
+                            logical,
+                            ((start_hi << 32) | start_lo, len as u32, unwritten),
+                        )
+                        .is_some()
+                {
+                    bail!("invalid ext4 extent length or duplicate logical block");
+                }
             } else {
                 let leaf_lo = u32::from_le_bytes([e[4], e[5], e[6], e[7]]) as u64;
                 let leaf_hi = u16::from_le_bytes([e[8], e[9]]) as u64;
@@ -1035,29 +1075,26 @@ impl Volume {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)?;
-        if let Err(err) = out.write_all(&data).and_then(|()| out.flush()) {
-            drop(out);
-            let _ = fs::remove_file(&target);
-            return Err(err.into());
-        }
-        // Restore timestamps from the inode (Unix seconds).
+        let parent = target
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("missing output directory"))?;
+        let mut out = HashingWriter::new(tempfile::NamedTempFile::new_in(parent)?);
+        out.write_all(&data)?;
         let mtime = crate::times::from_unix(inode_mtime(inode));
         let atime = crate::times::from_unix(inode_atime(inode));
-        crate::times::apply(&out, mtime, atime);
-        Ok((
-            target.strip_prefix(out_dir)?.to_path_buf(),
-            hash::digest(&data),
-        ))
+        crate::recover::publish_file(out, size, out_dir, &target, (mtime, atime))
     }
+}
+
+struct BlockMap {
+    physical: Vec<u64>,
+    entirely_unwritten: bool,
 }
 
 struct DirEntry {
     ino: u32,
     name: String,
+    live: bool,
 }
 
 fn inode_mode(inode: &[u8]) -> u16 {

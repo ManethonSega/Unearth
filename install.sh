@@ -1,19 +1,11 @@
 #!/bin/sh
-# unearth installer — download a prebuilt binary from the latest GitHub
-# Release and drop it on your PATH. No Rust toolchain required.
-#
-#   curl -fsSL https://raw.githubusercontent.com/MarcelRoozekrans/unearth/main/install.sh | sh
-#
-# Environment overrides:
-#   UNEARTH_VERSION   tag to install (e.g. v0.4.0); default: latest release
-#   UNEARTH_BIN_DIR   install directory; default: $HOME/.local/bin
-#
-# POSIX sh; needs curl (or wget) and tar. For Windows, download the .zip asset
-# from the Releases page instead.
+# Install the ManethonSega fork. With UNEARTH_VERSION, use that fork release.
+# Otherwise build the fork's repair branch, or pin UNEARTH_REF to a commit.
+# UNEARTH_BIN_DIR defaults to $HOME/.local/bin.
 
 set -eu
 
-REPO="MarcelRoozekrans/unearth"
+REPO="ManethonSega/Unearth"
 BIN="unearth"
 BIN_DIR="${UNEARTH_BIN_DIR:-$HOME/.local/bin}"
 
@@ -22,13 +14,27 @@ err() {
 	exit 1
 }
 
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+if [ -z "${UNEARTH_VERSION:-}" ]; then
+    command -v cargo >/dev/null 2>&1 || err "Rust 1.89+ is required to build the fork"
+    if [ -n "${UNEARTH_REF:-}" ]; then
+        set -- --rev "$UNEARTH_REF"
+    else
+        set -- --branch xel/ext4-recovery-0.4.1
+    fi
+    cargo install --locked --git "https://github.com/$REPO.git" "$@" --root "$tmp" --bin "$BIN" "$BIN"
+    mkdir -p "$BIN_DIR"
+    install -m 0755 "$tmp/bin/$BIN" "$BIN_DIR/$BIN"
+    echo "Installed $REPO to $BIN_DIR/$BIN"
+    exit 0
+fi
 # --- pick a downloader --------------------------------------------------------
 if command -v curl >/dev/null 2>&1; then
 	dl() { curl -fsSL "$1"; }
-	dl_head_location() { curl -fsSLI -o /dev/null -w '%{url_effective}' "$1"; }
 elif command -v wget >/dev/null 2>&1; then
 	dl() { wget -qO- "$1"; }
-	dl_head_location() { wget -q -O /dev/null --max-redirect=10 "$1" 2>&1 || true; }
 else
 	err "need curl or wget"
 fi
@@ -56,23 +62,15 @@ case "$os" in
 		;;
 esac
 
-# --- resolve the version tag --------------------------------------------------
-tag="${UNEARTH_VERSION:-}"
-if [ -z "$tag" ]; then
-	# Follow the /releases/latest redirect and read the tag from the final URL.
-	final="$(dl_head_location "https://github.com/$REPO/releases/latest")" ||
-		err "could not determine the latest release"
-	tag="${final##*/tag/}"
-	[ "$tag" != "$final" ] || err "could not parse the latest release tag from '$final'"
-fi
+tag="$UNEARTH_VERSION"
+case "$tag" in
+    *[!A-Za-z0-9._-]* | .* | -* ) err "invalid fork release tag" ;;
+esac
 
 asset="${BIN}-${tag}-${target}.tar.gz"
 url="https://github.com/$REPO/releases/download/${tag}/${asset}"
 
 # --- download, extract, install -----------------------------------------------
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-
 echo "Downloading $asset ($tag)…"
 dl "$url" >"$tmp/$asset" || err "download failed: $url"
 tar xzf "$tmp/$asset" -C "$tmp" || err "extract failed (corrupt or wrong asset?)"

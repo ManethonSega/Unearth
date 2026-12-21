@@ -67,7 +67,7 @@ fn deleted_lfn_entry(seq: u8, chars: &str) -> [u8; 32] {
     let ranges = [1usize..11, 14..26, 28..32];
     let mut k = 0;
     for r in ranges {
-        for pair in e[r].chunks_exact_mut(2) {
+        for pair in e[r].as_chunks_mut::<2>().0 {
             pair.copy_from_slice(&units[k].to_le_bytes());
             k += 1;
         }

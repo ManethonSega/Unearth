@@ -4,6 +4,7 @@ on:
     branches: [xel/ext4-recovery-0.4.1]
     paths:
       - .github/workflows/xel-ext4.yml
+      - install.sh
       - src/ext4.rs
       - src/ext4/**
       - src/main.rs
@@ -24,6 +25,7 @@ jobs:
           persist-credentials: false
       - name: Build and test the exact checkout
         run: |
+          python3 tests/xel/check_fork_installer.py
           cargo test --locked --lib ext4::tests
           cargo test --locked --test ext4_test
           cargo build --locked --release --bin unearth

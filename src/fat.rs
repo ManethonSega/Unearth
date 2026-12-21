@@ -424,9 +424,7 @@ impl Volume {
                 continue;
             }
             match self.write_file(src, out_dir, &df) {
-                Ok((_, digest)) => {
-                    stats.record_recovered(df.path.clone(), df.size as u64, Some(digest))
-                }
+                Ok((path, digest)) => stats.record_recovered(path, df.size as u64, Some(digest)),
                 Err(_) => stats.record_skipped(df.path.clone(), df.size as u64),
             }
         }
@@ -440,14 +438,13 @@ impl Volume {
         src: &Source,
         out_dir: &Path,
         df: &DeletedFile,
-    ) -> Result<(u64, [u8; 32])> {
+    ) -> Result<(PathBuf, [u8; 32])> {
         let target = unique_path(out_dir, &df.path);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let file =
-            fs::File::create(&target).with_context(|| format!("creating {}", target.display()))?;
-        let mut out = HashingWriter::new(file);
+        let parent = target.parent().context("missing output directory")?;
+        let mut out = HashingWriter::new(tempfile::NamedTempFile::new_in(parent)?);
 
         let mut remaining = df.size as u64;
         let mut pos = self.cluster_offset(df.start_cluster);
@@ -464,10 +461,7 @@ impl Volume {
             remaining -= n as u64;
             pos += n as u64;
         }
-        out.flush().ok();
-        let (out, digest) = out.into_parts();
-        crate::times::apply(&out, df.mtime, df.atime);
-        Ok((df.size as u64 - remaining, digest))
+        crate::recover::publish_file(out, df.size as u64, out_dir, &target, (df.mtime, df.atime))
     }
 
     /// Walk live directories (starting at the root), collecting deleted files
@@ -587,7 +581,7 @@ fn parse_entries(bytes: &[u8]) -> Vec<ParsedEntry> {
     // LFN parts collected in physical order (highest sequence first).
     let mut lfn_parts: Vec<String> = Vec::new();
 
-    for slot in bytes.chunks_exact(ENTRY_SIZE) {
+    for slot in bytes.as_chunks::<ENTRY_SIZE>().0 {
         let first = slot[0];
         if first == 0x00 {
             // Free slot that has never been used; reset any pending LFN run.
@@ -670,7 +664,7 @@ fn extract_lfn_chars(slot: &[u8]) -> String {
     let mut units: Vec<u16> = Vec::with_capacity(13);
     let ranges = [1usize..11, 14..26, 28..32];
     for r in ranges {
-        for pair in slot[r].chunks_exact(2) {
+        for pair in slot[r].as_chunks::<2>().0 {
             units.push(u16::from_le_bytes([pair[0], pair[1]]));
         }
     }
@@ -757,7 +751,7 @@ mod tests {
         let ranges = [1usize..11, 14..26, 28..32];
         let mut k = 0;
         for r in ranges {
-            for pair in e[r].chunks_exact_mut(2) {
+            for pair in e[r].as_chunks_mut::<2>().0 {
                 pair.copy_from_slice(&units[k].to_le_bytes());
                 k += 1;
             }

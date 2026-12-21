@@ -196,7 +196,7 @@ impl<'a> Journal<'a> {
                     let count = be32(&block, 12) as usize;
                     let width = if self.is_64bit { 8 } else { 4 };
                     if !(16..=block.len() - 4).contains(&count)
-                        || (count - 16) % width != 0
+                        || !(count - 16).is_multiple_of(width)
                         || !zeroed_checksum(&block, block.len() - 4, self.seed)
                     {
                         return Ok(None);
@@ -269,26 +269,22 @@ struct HistoricalName {
     extent_inode: Option<(u32, Vec<u8>)>,
 }
 
-pub(super) type Candidate = (PathBuf, Option<Vec<u8>>);
+pub(super) type Candidates = BTreeMap<u32, Option<(PathBuf, Option<Vec<u8>>)>>;
 
 pub(super) fn find(
     volume: &Volume,
     source: &Source,
     directories: &DirectoryBlocks,
-    known_names: &BTreeMap<u32, PathBuf>,
-) -> Result<Vec<Candidate>> {
+) -> Result<Candidates> {
     if directories.0.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BTreeMap::new());
     }
     let Some(journal) = Journal::open(volume, source)? else {
-        return Ok(Vec::new());
+        return Ok(BTreeMap::new());
     };
     let mut names = BTreeMap::<u32, Option<HistoricalName>>::new();
     journal.scan(|transaction| {
         for (ino, candidate) in names_in_transaction(&journal, transaction, directories)? {
-            if known_names.contains_key(&ino) {
-                continue;
-            }
             match names.entry(ino) {
                 Entry::Vacant(slot) => {
                     slot.insert(Some(candidate));
@@ -307,15 +303,24 @@ pub(super) fn find(
         }
         Ok(())
     })?;
-    let mut names: BTreeMap<_, _> = names
-        .into_iter()
-        .filter_map(|(ino, name)| Some((ino, name?)))
-        .collect();
-    find_extent_history(&journal, &mut names)?;
-    Ok(names
-        .into_values()
-        .map(|entry| (entry.path, entry.extent_inode.map(|(_, inode)| inode)))
-        .collect())
+    let mut candidates = BTreeMap::new();
+    let mut recoverable = BTreeMap::new();
+    for (ino, name) in names {
+        if let Some(name) = name {
+            recoverable.insert(ino, name);
+        } else {
+            // An ambiguous journal name also suppresses a weaker slack name.
+            candidates.insert(ino, None);
+        }
+    }
+    find_extent_history(&journal, &mut recoverable)?;
+    for (ino, name) in recoverable {
+        candidates.insert(
+            ino,
+            Some((name.path, name.extent_inode.map(|(_, inode)| inode))),
+        );
+    }
+    Ok(candidates)
 }
 
 fn older(sequence: u32, other: u32) -> bool {

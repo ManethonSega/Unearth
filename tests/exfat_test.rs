@@ -263,3 +263,26 @@ fn free_extents_reports_unallocated_clusters() {
     assert!(!covered(2), "cluster 2 (root) is allocated");
     assert!(!covered(4), "cluster 4 (bitmap) is allocated");
 }
+
+#[test]
+fn short_contiguous_copy_is_skipped_without_an_export() {
+    let data = cluster_byte_offset(3);
+    let mut img = vec![0u8; data + CLUSTER];
+    write_boot(&mut img);
+    write_fat(&mut img, ROOT_CLUSTER, 0xFFFF_FFFF);
+    let root = cluster_byte_offset(ROOT_CLUSTER);
+    let set = deleted_file_set("partial.txt", 3, 700, true);
+    img[root..root + set.len()].copy_from_slice(&set);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("partial.img");
+    let out = tmp.path().join("out");
+    std::fs::write(&input, img).unwrap();
+    let source = Source::open(&input).unwrap();
+    let volume = exfat::Volume::parse(&source, 0).unwrap();
+    let stats = volume
+        .recover_deleted(&source, &out, &recover::RecoverOptions::default())
+        .unwrap();
+    assert_eq!((stats.recovered, stats.skipped), (0, 1));
+    assert_eq!(std::fs::read_dir(out).unwrap().count(), 0);
+}

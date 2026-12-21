@@ -141,7 +141,20 @@ def make_fixture(base):
         output.seek(directory_offset)
         output.write(offline_directory)
     assert FILENAME not in debugfs(retained_name, "ls -l /")
-    return image, retained_name, payload, data_blocks, inode_number, journal
+    # Model inode-number reuse leaving an unrelated name in directory slack.
+    # Preserve the leaf checksum so that only filename provenance distinguishes
+    # this stale entry from the committed name.
+    conflict = base / "stale-name-conflict.dd"
+    shutil.copyfile(retained_name, conflict)
+    directory = bytearray(offline_directory)
+    wrong_name = b"stale__.txt"
+    assert len(wrong_name) == len(FILENAME.encode())
+    directory[stale_name:stale_name + len(wrong_name)] = wrong_name
+    struct.pack_into("<I", directory, BLOCK_SIZE - 4, crc32c(directory[:-12], dir_seed))
+    with conflict.open("r+b") as output:
+        output.seek(directory_offset)
+        output.write(directory)
+    return image, retained_name, conflict, payload, data_blocks, inode_number, journal
 
 
 def crc32c(data, crc=0xFFFFFFFF):
@@ -274,7 +287,7 @@ def main(binary):
     with tempfile.TemporaryDirectory(prefix="unearth-journal-") as directory:
         base = Path(directory)
         base.chmod(0o755)
-        kernel_image, retained_name, payload, data_blocks, inode, journal = make_fixture(base)
+        kernel_image, retained_name, conflict, payload, data_blocks, inode, journal = make_fixture(base)
         changed = base / "overwritten.dd"
         allocated = base / "allocated.dd"
         no_journal = base / "no-journal.dd"
@@ -312,6 +325,7 @@ def main(binary):
         for path, case, comparison, status in (
             (kernel_image, "unmodified kernel deletion wiped directory entry", "exact", "unverified"),
             (retained_name, "retained directory entry control", "exact", "unverified"),
+            (conflict, "committed filename outranks conflicting slack", "exact", "unverified"),
             (changed, "overwritten free extent", "different", "unverified"),
             (allocated, "currently allocated extent", "absent", "skipped"),
             (no_journal, "journal removed from test copy", "absent", None),

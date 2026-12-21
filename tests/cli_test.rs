@@ -971,3 +971,145 @@ fn undelete_offset_override_recovers() {
         b"recover me via offset"
     );
 }
+
+#[test]
+fn image_rejects_source_aliases_and_preserves_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source");
+    let alias = tmp.path().join("alias");
+    let output = tmp.path().join("out");
+    let data = b"disposable imaging input";
+    std::fs::write(&source, data).unwrap();
+    std::fs::hard_link(&source, &alias).unwrap();
+    for args in [
+        vec!["image", source.to_str().unwrap(), alias.to_str().unwrap()],
+        vec![
+            "image",
+            source.to_str().unwrap(),
+            output.to_str().unwrap(),
+            "--map",
+            alias.to_str().unwrap(),
+        ],
+        vec![
+            "image",
+            source.to_str().unwrap(),
+            output.to_str().unwrap(),
+            "--summary",
+            alias.to_str().unwrap(),
+        ],
+        vec![
+            "image",
+            source.to_str().unwrap(),
+            output.to_str().unwrap(),
+            "--map",
+            output.to_str().unwrap(),
+        ],
+    ] {
+        assert!(!run(&args).status.success());
+        assert_eq!(std::fs::read(&source).unwrap(), data);
+        assert!(!output.exists());
+    }
+}
+
+#[test]
+fn image_resume_rejects_stale_map_source_output_and_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = tmp.path().join("first");
+    let second = tmp.path().join("second");
+    let output = tmp.path().join("out");
+    let map = tmp.path().join("out.map");
+    std::fs::write(&first, [1; 8192]).unwrap();
+    std::fs::write(&second, [2; 8192]).unwrap();
+    let first = first.to_str().unwrap();
+    let second = second.to_str().unwrap();
+    let output = output.to_str().unwrap();
+    let map = map.to_str().unwrap();
+    assert!(run(&["image", first, output, "--map", map])
+        .status
+        .success());
+    let saved = std::fs::read(map).unwrap();
+    assert!(!run(&["image", second, output, "--map", map, "--resume"])
+        .status
+        .success());
+    assert!(
+        !run(&["image", first, output, "--map", map, "--resume", "--start", "16"])
+            .status
+            .success()
+    );
+    assert_eq!(std::fs::read(output).unwrap(), [1; 8192]);
+    std::fs::write(output, [3; 8192]).unwrap();
+    assert!(!run(&["image", first, output, "--map", map, "--resume"])
+        .status
+        .success());
+    assert_eq!(std::fs::read(output).unwrap(), [3; 8192]);
+    assert_eq!(std::fs::read(map).unwrap(), saved);
+}
+
+#[test]
+fn scan_resume_checks_input_and_existing_exports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = tmp.path().join("first");
+    let second = tmp.path().join("second");
+    let output = tmp.path().join("out");
+    let checkpoint = tmp.path().join("scan.checkpoint");
+    std::fs::write(&first, b"%PDF-1.0\n% disposable scan case\n%%EOF\n").unwrap();
+    std::fs::copy(&first, &second).unwrap();
+    let first = first.to_str().unwrap();
+    let second = second.to_str().unwrap();
+    let output = output.to_str().unwrap();
+    let checkpoint = checkpoint.to_str().unwrap();
+    let scan = |source, resume| {
+        let mut args = vec![
+            "scan",
+            source,
+            "-o",
+            output,
+            "--checkpoint",
+            checkpoint,
+            "--type",
+            "pdf",
+        ];
+        if resume {
+            args.push("--resume");
+        }
+        run(&args)
+    };
+    assert!(scan(first, false).status.success());
+    let mut files = std::fs::read_dir(output).unwrap();
+    let file = files
+        .next()
+        .expect("PDF fixture must be exported")
+        .unwrap()
+        .path();
+    assert!(files.next().is_none());
+    assert!(scan(first, true).status.success());
+    assert!(!scan(second, true).status.success());
+    std::fs::write(&file, b"changed export").unwrap();
+    assert!(!scan(first, true).status.success());
+}
+
+#[test]
+fn fat_short_read_leaves_no_export() {
+    let mut fixture = common::fat32_volume(b"PARTIAL ", b"TXT", &[7; 1500]);
+    fixture.truncate((545 + 1) * 512);
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("partial.img");
+    let output = tmp.path().join("out");
+    let report = tmp.path().join("report.json");
+    std::fs::write(&source, fixture).unwrap();
+    let run = run(&[
+        "undelete",
+        source.to_str().unwrap(),
+        "--offset",
+        "0",
+        "--output",
+        output.to_str().unwrap(),
+        "--report",
+        report.to_str().unwrap(),
+    ]);
+    assert!(run.status.success());
+    assert!(std::fs::read_to_string(report)
+        .unwrap()
+        .contains("\"status\": \"skipped\""));
+    assert_eq!(std::fs::read_dir(output).unwrap().count(), 0);
+}
