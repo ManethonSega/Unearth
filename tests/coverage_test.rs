@@ -20,7 +20,11 @@ fn recover_one(disk: &[u8], expected_name: &str, expected: &[u8], expected_fs: &
     let stats = volumes[0]
         .recover_deleted(&source, &out, &RecoverOptions::default())
         .unwrap();
-    assert_eq!(stats.recovered, 1, "should recover one file");
+    if expected_fs == "ext2/3/4" {
+        assert_eq!((stats.recovered, stats.unverified), (0, 1));
+    } else {
+        assert_eq!((stats.recovered, stats.unverified), (1, 0));
+    }
     assert_eq!(std::fs::read(out.join(expected_name)).unwrap(), expected);
 }
 

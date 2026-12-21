@@ -491,7 +491,7 @@ impl Volume {
         // The System Use area begins after the file identifier, padded so it
         // starts on an even offset (a pad byte is present when the name length
         // is even).
-        let start = 33 + name_len + usize::from(name_len % 2 == 0);
+        let start = 33 + name_len + usize::from(name_len.is_multiple_of(2));
         if start >= rec.len() {
             return None;
         }
@@ -612,7 +612,9 @@ fn decode_name(bytes: &[u8], is_dir: bool, joliet: bool) -> String {
     let mut s = if joliet {
         // Joliet names are UCS-2 (UTF-16) big-endian.
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
@@ -745,7 +747,7 @@ mod tests {
         is_dir: bool,
         name: &[u8],
     ) -> usize {
-        let rec_len = 33 + name.len() + (name.len() % 2 == 0) as usize; // padded to even
+        let rec_len = 33 + name.len() + name.len().is_multiple_of(2) as usize; // padded to even
         buf[at] = rec_len as u8;
         buf[at + 2..at + 6].copy_from_slice(&lba.to_le_bytes());
         buf[at + 10..at + 14].copy_from_slice(&len.to_le_bytes());
@@ -769,7 +771,7 @@ mod tests {
         name: &[u8],
         rr_name: &[u8],
     ) -> usize {
-        let su = 33 + name.len() + (name.len() % 2 == 0) as usize; // system-use start
+        let su = 33 + name.len() + name.len().is_multiple_of(2) as usize; // system-use start
         let nm = 5 + rr_name.len(); // NM entry length
         let rec_len = su + nm + ((su + nm) % 2); // pad whole record to even
         buf[at] = rec_len as u8;
@@ -1052,7 +1054,7 @@ mod tests {
 
         // Build the file record by hand: short name + NM(CONTINUE, part1) + CE.
         let name: &[u8] = b"LONG.TXT;1";
-        let su = 33 + name.len() + (name.len() % 2 == 0) as usize;
+        let su = 33 + name.len() + name.len().is_multiple_of(2) as usize;
         let nm_len = 5 + part1.len();
         let body = su + nm_len + 28; // + a 28-byte CE entry
         let rec_len = body + (body % 2);

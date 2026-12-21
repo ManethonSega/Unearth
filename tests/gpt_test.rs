@@ -56,7 +56,8 @@ fn build_ext_volume(payload: &[u8]) -> Vec<u8> {
     v[sb + 0x28..sb + 0x2C].copy_from_slice(&32u32.to_le_bytes());
     v[sb + 0x38..sb + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
     v[sb + 0x58..sb + 0x5A].copy_from_slice(&(INODE_SIZE as u16).to_le_bytes());
-    v[sb + 0x60..sb + 0x64].copy_from_slice(&0x0002u32.to_le_bytes());
+    v[sb + 0x60..sb + 0x64].copy_from_slice(&0x0042u32.to_le_bytes()); // FILETYPE | EXTENTS
+    v[2 * BS..2 * BS + 4].copy_from_slice(&3u32.to_le_bytes()); // block bitmap
     v[2 * BS + 8..2 * BS + 12].copy_from_slice(&(ITAB as u32).to_le_bytes());
 
     winode(&mut v, 2, 0x41ED, 3, 0, BS as u32, ROOT as u32);
@@ -72,7 +73,7 @@ fn build_ext_volume(payload: &[u8]) -> Vec<u8> {
     v[DATA * BS..DATA * BS + payload.len()].copy_from_slice(payload);
     wd(&mut v, ROOT, 0, 2, 12, ".", 2);
     wd(&mut v, ROOT, 12, 2, (BS - 12) as u16, "..", 2);
-    wd(&mut v, ROOT, 28, 11, 24, "gpt_recovered.bin", 1);
+    wd(&mut v, ROOT, 24, 11, 28, "gpt_recovered.bin", 1);
     v
 }
 
@@ -117,7 +118,8 @@ fn detects_and_recovers_from_gpt() {
     let stats = volumes[0]
         .recover_deleted(&source, &out_dir, &recover::RecoverOptions::default())
         .unwrap();
-    assert_eq!(stats.recovered, 1);
+    assert_eq!(stats.recovered, 0);
+    assert_eq!(stats.unverified, 1);
     assert_eq!(
         std::fs::read(out_dir.join("gpt_recovered.bin")).unwrap(),
         b"recovered from a GPT partition"

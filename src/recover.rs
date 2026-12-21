@@ -32,6 +32,29 @@ use crate::{
     udf, ufs, xfs,
 };
 
+/// Publish a complete, synced extraction at its actual non-colliding path.
+pub(crate) fn publish_file(
+    mut writer: crate::hash::HashingWriter<tempfile::NamedTempFile>,
+    expected: u64,
+    out_dir: &Path,
+    target: &Path,
+    times: (Option<SystemTime>, Option<SystemTime>),
+) -> Result<(PathBuf, [u8; 32])> {
+    use std::io::Write;
+    writer.flush()?;
+    let (temporary, digest) = writer.into_parts();
+    if temporary.as_file().metadata()?.len() != expected {
+        bail!("source ended before the deleted file was complete");
+    }
+    crate::times::apply(temporary.as_file(), times.0, times.1);
+    temporary.as_file().sync_all()?;
+    let path = target.strip_prefix(out_dir)?.to_path_buf();
+    temporary
+        .persist_noclobber(target)
+        .map_err(|error| error.error)?;
+    Ok((path, digest))
+}
+
 /// Options controlling a recovery run.
 #[derive(Clone, Default)]
 pub struct RecoverOptions {
@@ -72,8 +95,8 @@ impl RecoverOptions {
         }
         match mtime {
             Some(t) => {
-                self.modified_after.map_or(true, |a| t >= a)
-                    && self.modified_before.map_or(true, |b| t <= b)
+                self.modified_after.is_none_or(|a| t >= a)
+                    && self.modified_before.is_none_or(|b| t <= b)
             }
             None => true,
         }
@@ -81,7 +104,7 @@ impl RecoverOptions {
 
     /// Whether a file of `size` bytes falls within the configured size window.
     pub fn size_ok(&self, size: u64) -> bool {
-        size >= self.min_size && self.max_size.map_or(true, |max| size <= max)
+        size >= self.min_size && self.max_size.is_none_or(|max| size <= max)
     }
 }
 
@@ -145,11 +168,24 @@ pub struct RecoveredFile {
     /// Path relative to the volume root.
     pub path: PathBuf,
     pub size: u64,
-    /// Whether the data was successfully recovered (false = skipped/corrupt).
+    /// Whether the backend reported a successful recovery.
     pub recovered: bool,
-    /// SHA-256 of the recovered bytes, when they were written. `None` for
-    /// skipped files and for dry runs (where nothing is read or written).
+    /// Whether the entry is a candidate with unknown original content.
+    pub unverified: bool,
+    /// SHA-256 of the bytes written, when available.
     pub sha256: Option<[u8; 32]>,
+}
+
+impl RecoveredFile {
+    pub fn status(&self) -> &'static str {
+        if self.recovered {
+            "recovered"
+        } else if self.unverified {
+            "unverified"
+        } else {
+            "skipped"
+        }
+    }
 }
 
 /// Outcome of recovering deleted files from one volume.
@@ -157,6 +193,7 @@ pub struct RecoveredFile {
 pub struct RecoverStats {
     pub recovered: u64,
     pub bytes_recovered: u64,
+    pub unverified: u64,
     /// Entries that looked deleted but failed validation (bad cluster/size).
     pub skipped: u64,
     /// Per-file records (populated for the recovery report).
@@ -173,6 +210,19 @@ impl RecoverStats {
             path,
             size,
             recovered: true,
+            unverified: false,
+            sha256,
+        });
+    }
+
+    /// Record a candidate without incrementing recovery totals.
+    pub fn record_unverified(&mut self, path: PathBuf, size: u64, sha256: Option<[u8; 32]>) {
+        self.unverified += 1;
+        self.files.push(RecoveredFile {
+            path,
+            size,
+            recovered: false,
+            unverified: true,
             sha256,
         });
     }
@@ -184,6 +234,7 @@ impl RecoverStats {
             path,
             size,
             recovered: false,
+            unverified: false,
             sha256: None,
         });
     }

@@ -219,7 +219,7 @@ fn build_ntfs_volume(deleted_files: usize) -> Vec<u8> {
     let mft_byte = |rec: usize| MFT_CLUSTER * CLUSTER + rec * RECORD;
 
     let pad8 = |mut a: Vec<u8>| {
-        while a.len() % 8 != 0 {
+        while !a.len().is_multiple_of(8) {
             a.push(0);
         }
         a

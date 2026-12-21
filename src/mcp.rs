@@ -593,7 +593,7 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                             dry_run: true,
                         };
                         match v.recover_deleted(&source, Path::new("."), &opts) {
-                            Ok(stbuf) => n(stbuf.recovered),
+                            Ok(stbuf) => n(stbuf.recovered + stbuf.unverified),
                             Err(_) => Json::Null,
                         }
                     } else {
@@ -701,12 +701,10 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
             let dry_run = arg_bool("dry_run").unwrap_or(false);
             let include_files = arg_bool("include_files").unwrap_or(true);
             let resume = arg_bool("resume").unwrap_or(false);
-            // A checkpoint file enables resume; default it next to the output.
-            let checkpoint: Option<String> = args
+            let checkpoint = args
                 .and_then(|a| a.get("checkpoint"))
                 .and_then(|v| v.as_str())
-                .map(String::from)
-                .or_else(|| Some(format!("{output_dir}.checkpoint")));
+                .map(String::from);
             // Runtime-injected custom carvers, parsed up front so a malformed
             // spec is reported synchronously rather than failing the background
             // job. Empty when the argument is absent.
@@ -719,6 +717,10 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                 let source = open(&source_path)?;
                 let mut active = signatures::select(&types).map_err(|e| e.to_string())?;
                 active.extend(custom.iter().copied());
+                let checkpoint = checkpoint.or_else(|| {
+                    let resumable = source.file().metadata().is_ok_and(|meta| meta.is_file());
+                    (resume || (!dry_run && resumable)).then(|| format!("{output_dir}.checkpoint"))
+                });
                 let opts = carver::CarveOptions {
                     output_dir: output_dir.clone().into(),
                     start: 0,
@@ -906,6 +908,7 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
             let multi = volumes.len() > 1;
             let include_files = arg_bool("include_files").unwrap_or(true);
             let (mut recovered, mut bytes, mut skipped) = (0u64, 0u64, 0u64);
+            let mut unverified = 0u64;
             let mut files: Vec<Json> = Vec::new();
             let mut total_files = 0usize;
             for (i, vol) in volumes.iter().enumerate() {
@@ -920,6 +923,7 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                 recovered += st.recovered;
                 bytes += st.bytes_recovered;
                 skipped += st.skipped;
+                unverified += st.unverified;
                 if include_files {
                     total_files += st.files.len();
                     for f in &st.files {
@@ -931,6 +935,7 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                             ("path", s(f.path.to_string_lossy().into_owned())),
                             ("size", n(f.size)),
                             ("recovered", Json::Bool(f.recovered)),
+                            ("status", s(f.status().to_string())),
                             (
                                 "sha256",
                                 match &f.sha256 {
@@ -949,6 +954,7 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                 ("recovered", n(recovered)),
                 ("bytes_recovered", n(bytes)),
                 ("skipped", n(skipped)),
+                ("unverified", n(unverified)),
             ];
             if include_files {
                 result.push(("files_truncated", Json::Bool(total_files > files.len())));

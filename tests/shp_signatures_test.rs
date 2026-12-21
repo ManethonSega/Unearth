@@ -25,7 +25,7 @@ fn filler(seed: u64, n: usize) -> Vec<u8> {
 /// (file code 9994 big-endian, total length in 16-bit words at offset 24,
 /// version 1000 little-endian at offset 28) followed by record data.
 fn make_shp(total: usize) -> Vec<u8> {
-    assert!(total >= 100 && total % 2 == 0);
+    assert!(total >= 100 && total.is_multiple_of(2));
     let mut v = filler(3, total);
     v[0..4].copy_from_slice(&9994u32.to_be_bytes()); // file code
     v[4..24].copy_from_slice(&[0u8; 20]); // five unused ints

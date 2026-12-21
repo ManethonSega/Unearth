@@ -58,7 +58,8 @@ pub fn ext_volume(name: &str, payload: &[u8]) -> Vec<u8> {
     v[sb + 0x28..sb + 0x2C].copy_from_slice(&32u32.to_le_bytes());
     v[sb + 0x38..sb + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
     v[sb + 0x58..sb + 0x5A].copy_from_slice(&(EXT_ISIZE as u16).to_le_bytes());
-    v[sb + 0x60..sb + 0x64].copy_from_slice(&0x0002u32.to_le_bytes());
+    v[sb + 0x60..sb + 0x64].copy_from_slice(&0x0042u32.to_le_bytes()); // FILETYPE | EXTENTS
+    v[2 * EXT_BS..2 * EXT_BS + 4].copy_from_slice(&3u32.to_le_bytes()); // block bitmap
     v[2 * EXT_BS + 8..2 * EXT_BS + 12].copy_from_slice(&(EXT_ITAB as u32).to_le_bytes());
 
     ext_inode(&mut v, 2, 0x41ED, 3, 0, EXT_BS as u32, EXT_ROOT_DIR as u32);
@@ -75,7 +76,8 @@ pub fn ext_volume(name: &str, payload: &[u8]) -> Vec<u8> {
 
     ext_dirent(&mut v, EXT_ROOT_DIR, 0, 2, 12, ".", 2);
     ext_dirent(&mut v, EXT_ROOT_DIR, 12, 2, (EXT_BS - 12) as u16, "..", 2);
-    ext_dirent(&mut v, EXT_ROOT_DIR, 28, 11, 24, name, 1);
+    let record_size = (8 + name.len()).div_ceil(4) * 4;
+    ext_dirent(&mut v, EXT_ROOT_DIR, 24, 11, record_size as u16, name, 1);
     v
 }
 

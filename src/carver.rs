@@ -147,21 +147,17 @@ pub fn carve_seeded(
     // any digests the caller already recovered by other means).
     let mut seen: HashSet<[u8; 32]> = seed;
 
-    // Resume from a checkpoint if asked and one exists: continue from the saved
-    // position with the prior run's tally, dedup set, and skip boundary. A
-    // corrupt checkpoint is treated as "start over" (always safe).
+    let checkpoint = ScanCheckpoint::new(source, active, opts, base_start, scan_end)?;
     let mut scan_start = base_start;
-    let resume_path = opts
-        .checkpoint
-        .as_ref()
-        .filter(|p| opts.resume && p.exists());
-    if let Some(path) = resume_path {
-        if let Some(saved) = read_checkpoint(path) {
-            scan_start = saved.pos.clamp(base_start, scan_end);
-            skip_until = saved.skip_until;
-            seen.extend(saved.seen);
-            stats = saved.stats;
-        }
+    if opts.resume {
+        let checkpoint = checkpoint
+            .as_ref()
+            .context("resume requires a scan checkpoint")?;
+        let saved = checkpoint.load(base_start, scan_end, &opts.output_dir)?;
+        scan_start = saved.pos;
+        skip_until = saved.skip_until;
+        seen.extend(saved.seen);
+        stats = saved.stats;
     }
 
     let mut abs = scan_start;
@@ -236,10 +232,10 @@ pub fn carve_seeded(
                                 if let Some(max) = opts.max_files {
                                     if stats.files_recovered >= max {
                                         progress.finish(stats.bytes_scanned);
-                                        if let Some(path) = &opts.checkpoint {
-                                            write_checkpoint(
-                                                path, abs, scan_end, skip_until, &stats, &seen,
-                                                opts.dedup,
+                                        if let Some(checkpoint) = &checkpoint {
+                                            let next = magic_abs.saturating_add(1);
+                                            checkpoint.save(
+                                                next, skip_until, &stats, &seen, opts.dedup,
                                             )?;
                                         }
                                         return Ok(stats);
@@ -260,9 +256,9 @@ pub fn carve_seeded(
         progress.update(stats.bytes_scanned);
 
         // Checkpoint periodically so an interrupted scan loses little progress.
-        if let Some(path) = &opts.checkpoint {
+        if let Some(checkpoint) = &checkpoint {
             if abs - last_checkpoint >= CHECKPOINT_INTERVAL {
-                write_checkpoint(path, abs, scan_end, skip_until, &stats, &seen, opts.dedup)?;
+                checkpoint.save(abs, skip_until, &stats, &seen, opts.dedup)?;
                 last_checkpoint = abs;
             }
         }
@@ -271,8 +267,8 @@ pub fn carve_seeded(
     progress.finish(stats.bytes_scanned);
     // Persist a final checkpoint (covers completion and cancellation). On a
     // completed scan `pos == scan_end`, so a later resume is a no-op.
-    if let Some(path) = &opts.checkpoint {
-        write_checkpoint(path, abs, scan_end, skip_until, &stats, &seen, opts.dedup)?;
+    if let Some(checkpoint) = &checkpoint {
+        checkpoint.save(abs, skip_until, &stats, &seen, opts.dedup)?;
     }
     Ok(stats)
 }
@@ -285,67 +281,133 @@ struct LoadedCheckpoint {
     stats: CarveStats,
 }
 
-/// Write the scan checkpoint atomically (temp file + rename) so a crash never
-/// leaves a half-written checkpoint. Records the scan position, the skip
-/// boundary, the running tally, the dedup digests (when deduping), and the
-/// per-file manifest rows so a resumed run's `--report` stays complete.
-fn write_checkpoint(
-    path: &std::path::Path,
-    pos: u64,
-    end: u64,
-    skip_until: u64,
-    stats: &CarveStats,
-    seen: &HashSet<[u8; 32]>,
-    dedup: bool,
-) -> Result<()> {
-    let mut s = String::from("# unearth scan checkpoint v1\n");
-    s.push_str(&format!("pos {pos}\n"));
-    s.push_str(&format!("end {end}\n"));
-    s.push_str(&format!("skip_until {skip_until}\n"));
-    s.push_str(&format!("files {}\n", stats.files_recovered));
-    s.push_str(&format!("bytes {}\n", stats.bytes_recovered));
-    s.push_str(&format!("rejected {}\n", stats.rejected));
-    s.push_str(&format!("duplicates {}\n", stats.duplicates));
-    if dedup {
-        for h in seen {
-            s.push_str(&format!("seen {}\n", crate::hash::to_hex(h)));
-        }
-    }
-    for f in &stats.files {
-        s.push_str(&format!(
-            "file {} {} {} {} {}\n",
-            f.ext,
-            f.offset,
-            f.size,
-            crate::hash::to_hex(&f.sha256),
-            f.name
-        ));
-    }
+const CHECKPOINT_HEADER: &str = "# unearth scan checkpoint v2";
 
-    let tmp = path.with_extension("checkpoint.tmp");
-    fs::write(&tmp, s).with_context(|| format!("writing checkpoint {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("installing checkpoint {}", path.display()))?;
-    Ok(())
+struct ScanCheckpoint<'a> {
+    source: &'a Source,
+    path: &'a std::path::Path,
+    source_stamp: String,
+    key: String,
 }
 
-/// Read a scan checkpoint leniently: unparseable lines are skipped (so a
-/// truncated file degrades gracefully). Returns `None` only if the file cannot
-/// be read at all, in which case the caller starts a fresh scan.
-fn read_checkpoint(path: &std::path::Path) -> Option<LoadedCheckpoint> {
-    let text = fs::read_to_string(path).ok()?;
-    let mut pos = 0u64;
+impl<'a> ScanCheckpoint<'a> {
+    fn new(
+        source: &'a Source,
+        active: &[&Signature],
+        opts: &'a CarveOptions,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<Self>> {
+        if opts.dry_run && opts.resume {
+            anyhow::bail!("a dry run cannot resume a saved export");
+        }
+        let Some(path) = opts.checkpoint.as_deref().filter(|_| !opts.dry_run) else {
+            return Ok(None);
+        };
+        source.check_output_path(path)?;
+        let source_stamp = crate::source::file_stamp(source.file())?;
+        let output = fs::canonicalize(&opts.output_dir)?;
+        let key = format!(
+            "{source_stamp} {output:?} {start} {end} {} {:?} {} {} {} {} {} {active:?}",
+            opts.min_size,
+            opts.max_size,
+            opts.allow_nested,
+            opts.validate,
+            opts.dedup,
+            opts.organize,
+            opts.align
+        );
+        let key = crate::hash::to_hex(&crate::hash::digest(key.as_bytes()));
+        Ok(Some(Self {
+            source,
+            path,
+            source_stamp,
+            key,
+        }))
+    }
+
+    fn save(
+        &self,
+        pos: u64,
+        skip_until: u64,
+        stats: &CarveStats,
+        seen: &HashSet<[u8; 32]>,
+        dedup: bool,
+    ) -> Result<()> {
+        if crate::source::file_stamp(self.source.file())? != self.source_stamp {
+            anyhow::bail!("source changed during scan");
+        }
+        let mut s = format!("{CHECKPOINT_HEADER}\nkey {}\npos {pos}\n", self.key);
+        s.push_str(&format!("skip_until {skip_until}\n"));
+        s.push_str(&format!("files {}\n", stats.files_recovered));
+        s.push_str(&format!("bytes {}\n", stats.bytes_recovered));
+        s.push_str(&format!("rejected {}\n", stats.rejected));
+        s.push_str(&format!("duplicates {}\n", stats.duplicates));
+        if dedup {
+            for h in seen {
+                s.push_str(&format!("seen {}\n", crate::hash::to_hex(h)));
+            }
+        }
+        for f in &stats.files {
+            s.push_str(&format!(
+                "file {} {} {} {} {}\n",
+                f.ext,
+                f.offset,
+                f.size,
+                crate::hash::to_hex(&f.sha256),
+                f.name
+            ));
+        }
+
+        let checksum = crate::hash::to_hex(&crate::hash::digest(s.as_bytes()));
+        s.push_str(&format!("checksum {checksum}\n"));
+        self.source.write_sidecar(self.path, s.as_bytes())
+    }
+
+    fn load(&self, start: u64, end: u64, output: &std::path::Path) -> Result<LoadedCheckpoint> {
+        let text = fs::read_to_string(self.path)
+            .with_context(|| format!("reading scan checkpoint {}", self.path.display()))?;
+        let (body, checksum) = text
+            .rsplit_once("checksum ")
+            .context("incomplete scan checkpoint")?;
+        let expected = crate::hash::to_hex(&crate::hash::digest(body.as_bytes()));
+        if checksum.trim() != expected {
+            anyhow::bail!("scan checkpoint checksum mismatch");
+        }
+        let mut lines = body.lines();
+        if lines.next() != Some(CHECKPOINT_HEADER)
+            || lines.next().and_then(|line| line.strip_prefix("key ")) != Some(self.key.as_str())
+        {
+            anyhow::bail!("scan checkpoint does not match the source, output directory or options");
+        }
+        let saved = read_checkpoint(lines)?;
+        if !(start..=end).contains(&saved.pos)
+            || saved.skip_until > end
+            || saved.stats.files_recovered != saved.stats.files.len() as u64
+        {
+            anyhow::bail!("invalid scan checkpoint progress");
+        }
+        let output = fs::canonicalize(output)?;
+        for file in &saved.stats.files {
+            let path = fs::canonicalize(output.join(&file.name))?;
+            if !path.starts_with(&output) || !file_matches(&path, file.size, file.sha256)? {
+                anyhow::bail!("saved scan output no longer matches the checkpoint");
+            }
+        }
+        Ok(saved)
+    }
+}
+
+fn read_checkpoint(lines: std::str::Lines<'_>) -> Result<LoadedCheckpoint> {
+    let mut pos = None;
     let mut skip_until = 0u64;
     let mut seen: HashSet<[u8; 32]> = HashSet::new();
     let mut stats = CarveStats::default();
 
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    for line in lines {
         let mut it = line.splitn(6, ' ');
         match it.next() {
-            Some("pos") => pos = it.next().and_then(|v| v.parse().ok()).unwrap_or(pos),
+            Some("pos") => pos = it.next().and_then(|v| v.parse().ok()),
             Some("skip_until") => {
                 skip_until = it.next().and_then(|v| v.parse().ok()).unwrap_or(skip_until)
             }
@@ -387,12 +449,30 @@ fn read_checkpoint(path: &std::path::Path) -> Option<LoadedCheckpoint> {
             _ => {}
         }
     }
-    Some(LoadedCheckpoint {
-        pos,
+    Ok(LoadedCheckpoint {
+        pos: pos.context("invalid scan position")?,
         skip_until,
         seen,
         stats,
     })
+}
+
+fn file_matches(path: &std::path::Path, size: u64, digest: [u8; 32]) -> Result<bool> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    if file.metadata()?.len() != size {
+        return Ok(false);
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hasher.finalize() == digest)
 }
 
 /// Resolve an extension string back to the `&'static str` from the signature
@@ -1803,7 +1883,7 @@ fn pcapng_length(source: &Source, file_start: u64, limit: u64) -> Result<Option<
         }
         let total = rd32(&head[4..8]) as u64;
         // Every block is a multiple of 4 bytes and at least the 12-byte frame.
-        if total < 12 || total % 4 != 0 {
+        if total < 12 || !total.is_multiple_of(4) {
             break;
         }
         let next = pos.saturating_add(total);
@@ -2909,7 +2989,7 @@ fn macho_length(source: &Source, file_start: u64, limit: u64) -> Result<Option<u
         let cmd = u32f(&cmds[off..off + 4]);
         let cmdsize = u32f(&cmds[off + 4..off + 8]) as usize;
         // cmdsize must be 4-byte aligned and advance the cursor.
-        if cmdsize < 8 || cmdsize % 4 != 0 || off + cmdsize > cmds.len() {
+        if cmdsize < 8 || !cmdsize.is_multiple_of(4) || off + cmdsize > cmds.len() {
             return Ok(None);
         }
         let body = &cmds[off..off + cmdsize];
@@ -2975,7 +3055,7 @@ fn regf_length(source: &Source, file_start: u64, limit: u64) -> Result<Option<u6
     let hbins_size = u32::from_le_bytes([h[0x28], h[0x29], h[0x2A], h[0x2B]]) as u64;
     // A primary hive has major version 1 and file type 0; the hive-bins data is
     // made of 4096-byte bins, so its total size is a non-zero multiple of 4096.
-    if major != 1 || file_type != 0 || hbins_size == 0 || hbins_size % BASE_BLOCK != 0 {
+    if major != 1 || file_type != 0 || hbins_size == 0 || !hbins_size.is_multiple_of(BASE_BLOCK) {
         return Ok(None);
     }
     let total = BASE_BLOCK.saturating_add(hbins_size);
@@ -3254,7 +3334,7 @@ fn icc_length(source: &Source, file_start: u64, limit: u64) -> Result<Option<u64
         return Ok(None);
     }
     let size = u32::from_be_bytes(h) as u64;
-    if size < 128 || size % 4 != 0 {
+    if size < 128 || !size.is_multiple_of(4) {
         return Ok(None);
     }
     if file_start.saturating_add(size) > limit {
@@ -3763,7 +3843,7 @@ fn glb_length(source: &Source, file_start: u64, limit: u64) -> Result<Option<u64
     }
     let total = u32::from_le_bytes(h[8..12].try_into().unwrap()) as u64;
     // A GLB has at least a header plus one 8-byte JSON chunk preamble.
-    if total < 20 || total % 4 != 0 || file_start.saturating_add(total) > limit {
+    if total < 20 || !total.is_multiple_of(4) || file_start.saturating_add(total) > limit {
         return Ok(None);
     }
     // Walk the chunk table and confirm it sums to exactly `total`.
@@ -3780,7 +3860,7 @@ fn glb_length(source: &Source, file_start: u64, limit: u64) -> Result<Option<u64
         }
         let clen = u32::from_le_bytes(c[0..4].try_into().unwrap()) as u64;
         // Chunk data is 4-byte aligned per the glTF spec.
-        if clen % 4 != 0 {
+        if !clen.is_multiple_of(4) {
             return Ok(None);
         }
         // The first chunk must be the JSON scene description.
@@ -5841,7 +5921,7 @@ fn gguf_length(source: &Source, file_start: u64, limit: u64) -> Result<Option<u6
         let Some((blck, tsize)) = ggml_type_block(ttype) else {
             return Ok(None); // unknown type: don't guess a size
         };
-        if n_elems % blck != 0 {
+        if !n_elems.is_multiple_of(blck) {
             return Ok(None);
         }
         let nbytes = (n_elems / blck).saturating_mul(tsize);
@@ -5953,7 +6033,7 @@ fn pak_length(source: &Source, file_start: u64, limit: u64) -> Result<Option<u64
     }
     let dir_offset = u32::from_le_bytes(h[4..8].try_into().unwrap()) as u64;
     let dir_length = u32::from_le_bytes(h[8..12].try_into().unwrap()) as u64;
-    if dir_offset < 12 || dir_length == 0 || dir_length % 64 != 0 {
+    if dir_offset < 12 || dir_length == 0 || !dir_length.is_multiple_of(64) {
         return Ok(None);
     }
     let total = dir_offset.saturating_add(dir_length);
@@ -6746,7 +6826,7 @@ fn psxexe_length(source: &Source, file_start: u64, limit: u64) -> Result<Option<
         return Ok(None);
     }
     let text_size = u32::from_le_bytes(h[0x1C..0x20].try_into().unwrap()) as u64;
-    if text_size == 0 || text_size % HEADER != 0 {
+    if text_size == 0 || !text_size.is_multiple_of(HEADER) {
         return Ok(None);
     }
     let total = HEADER + text_size;
@@ -6963,7 +7043,7 @@ fn write_file(
     let base = format!("{:08}_{:#016x}.{}", stats.files_recovered, file_start, ext);
     // With `--organize`, group files into a per-type subdirectory; the manifest
     // name keeps the `<ext>/` prefix so `verify` still resolves it.
-    let (name, path): (String, PathBuf) = if opts.organize {
+    let (mut name, mut path): (String, PathBuf) = if opts.organize {
         (
             format!("{}/{}", ext, base),
             opts.output_dir.join(ext).join(&base),
@@ -6979,7 +7059,10 @@ fn write_file(
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        Some(fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?)
+        source.check_output_path(&path)?;
+        Some(tempfile::NamedTempFile::new_in(
+            path.parent().context("missing output directory")?,
+        )?)
     };
 
     let mut remaining = len;
@@ -6994,7 +7077,7 @@ fn write_file(
         let want = (remaining as usize).min(buf_len);
         let n = source.read_at(pos, &mut buf[..want])?;
         if n == 0 {
-            break;
+            anyhow::bail!("source ended before the carved file was complete");
         }
         if let Some(out) = out.as_mut() {
             out.write_all(&buf[..n])
@@ -7004,19 +7087,35 @@ fn write_file(
         remaining -= n as u64;
         pos += n as u64;
     }
-    if let Some(out) = out.as_mut() {
-        out.flush().ok();
-    }
-
     let digest = hasher.finalize();
     if opts.dedup && !seen.insert(digest) {
-        // Identical content already recovered; discard this copy.
-        drop(out);
-        if !opts.dry_run {
-            fs::remove_file(&path).ok();
-        }
         stats.duplicates += 1;
         return Ok(());
+    }
+    if let Some(mut out) = out {
+        out.as_file().sync_all()?;
+        let initial = name.clone();
+        let stem = initial
+            .strip_suffix(ext)
+            .and_then(|part| part.strip_suffix('.'));
+        let stem = stem.context("generated name is missing its extension")?;
+        for suffix in 1.. {
+            match out.persist_noclobber(&path) {
+                Ok(_) => break,
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if opts.resume && file_matches(&path, len, digest)? {
+                        break;
+                    }
+                    out = error.file;
+                    name = format!("{stem}_{suffix}.{ext}");
+                    path = opts.output_dir.join(&name);
+                }
+                Err(error) => {
+                    return Err(error.error)
+                        .with_context(|| format!("publishing {}", path.display()))
+                }
+            }
+        }
     }
 
     let written = len - remaining;
@@ -7231,7 +7330,7 @@ mod tests {
         v.push(1);
         let l = block_len.to_le_bytes();
         v.extend_from_slice(&l[0..3]);
-        v.extend(std::iter::repeat(0u8).take(block_len as usize));
+        v.extend(std::iter::repeat_n(0u8, block_len as usize));
         // Terminator block.
         v.push(0);
         v
@@ -7264,10 +7363,10 @@ mod tests {
         v.extend_from_slice(b"#!AMR\n");
         for _ in 0..count {
             v.push((ft << 3) & 0x7F); // ToC octet: frame-type bits, top bit clear
-            v.extend(std::iter::repeat(0u8).take(frame_size - 1));
+            v.extend(std::iter::repeat_n(0u8, frame_size - 1));
         }
         // Trailing bytes with the high bit set stop the frame walk.
-        v.extend(std::iter::repeat(0xFFu8).take(trailing));
+        v.extend(std::iter::repeat_n(0xFFu8, trailing));
         v
     }
 
@@ -7500,7 +7599,7 @@ mod tests {
             blk[8..10].copy_from_slice(&0x0410u16.to_le_bytes());
             v.extend_from_slice(&blk);
         }
-        v.extend(std::iter::repeat(0xABu8).take(trailing));
+        v.extend(std::iter::repeat_n(0xABu8, trailing));
         v
     }
 
@@ -7512,7 +7611,7 @@ mod tests {
                                                                                 // An MHDR chunk: length(28) + "MHDR" + 28 zero bytes + a dummy CRC.
         v.extend_from_slice(&28u32.to_be_bytes());
         v.extend_from_slice(b"MHDR");
-        v.extend(std::iter::repeat(0u8).take(28));
+        v.extend(std::iter::repeat_n(0u8, 28));
         v.extend_from_slice(&[0, 0, 0, 0]);
         // The terminating MEND chunk: length(0) + "MEND" + its constant CRC.
         v.extend_from_slice(&[0, 0, 0, 0]);
@@ -7536,7 +7635,7 @@ mod tests {
                                                                                 // A JHDR chunk: length(16) + "JHDR" + 16 zero bytes + a dummy CRC.
         v.extend_from_slice(&16u32.to_be_bytes());
         v.extend_from_slice(b"JHDR");
-        v.extend(std::iter::repeat(0u8).take(16));
+        v.extend(std::iter::repeat_n(0u8, 16));
         v.extend_from_slice(&[0, 0, 0, 0]);
         // The terminating IEND chunk: length(0) + "IEND" + its constant CRC.
         v.extend_from_slice(&[0, 0, 0, 0]);
@@ -8949,7 +9048,7 @@ mod tests {
         for &size in blocks {
             avro_encode_long(&mut v, 5); // object count
             avro_encode_long(&mut v, size as i64); // block byte size
-            v.extend(std::iter::repeat(0u8).take(size as usize));
+            v.extend(std::iter::repeat_n(0u8, size as usize));
             v.extend_from_slice(&sync);
         }
         v
@@ -9366,14 +9465,14 @@ mod tests {
         let base = 10 + dict.len() + 1; // +1 for the trailing newline
         let pad = (64 - (base % 64)) % 64;
         let mut header = dict.into_bytes();
-        header.extend(std::iter::repeat(b' ').take(pad));
+        header.extend(std::iter::repeat_n(b' ', pad));
         header.push(b'\n');
         let mut v = Vec::new();
         v.extend_from_slice(b"\x93NUMPY");
         v.extend_from_slice(&[1, 0]); // version 1.0
         v.extend_from_slice(&(header.len() as u16).to_le_bytes());
         v.extend_from_slice(&header);
-        v.extend(std::iter::repeat(0u8).take(data_len));
+        v.extend(std::iter::repeat_n(0u8, data_len));
         v
     }
 
@@ -9765,7 +9864,7 @@ mod tests {
         for &sz in frame_sizes {
             v.extend_from_slice(&sz.to_le_bytes()); // frame size
             v.extend_from_slice(&[0u8; 8]); // timestamp
-            v.extend(std::iter::repeat(0u8).take(sz as usize)); // frame data
+            v.extend(std::iter::repeat_n(0u8, sz as usize)); // frame data
         }
         v
     }

@@ -2,29 +2,35 @@
 
 Updated 21 December 2026.
 
-The standalone repair branch is based on Unearth 0.4.1. The default branch
-contains the upstream-derived baseline and this status record. Fork builds and
-the verified installer are available from the repair branch. The fork has no
-published GitHub release. The work remains isolated from Xel USB Importer.
+The fork's `main` includes the standalone repairs developed from Unearth 0.4.1
+and the later upstream updates that were already on `main`. The installer builds
+from `main` by default. The original qualification commit remains available for
+reference. The fork has no published GitHub release. This work remains isolated
+from Xel USB Importer.
 
 - [Upstream 0.4.1 baseline](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686)
 - [Repair branch](https://github.com/ManethonSega/Unearth/tree/xel/ext4-recovery-0.4.1)
 - [Qualified commit `3d231b3055cf9c1966da67339dbf91ff9aac27e8`](https://github.com/ManethonSega/Unearth/commit/3d231b3055cf9c1966da67339dbf91ff9aac27e8)
 - [Changes from 0.4.1](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...3d231b3055cf9c1966da67339dbf91ff9aac27e8)
-- [Installation at the qualified commit](https://github.com/ManethonSega/Unearth/blob/3d231b3055cf9c1966da67339dbf91ff9aac27e8/README.md#install-the-unearth-fork)
+- [Installation from main](README.md#install-the-unearth-fork)
 
 ## Findings and repairs
 
-| Finding | Repair on the qualified branch |
+| Finding | Repair in the fork |
 | --- | --- |
 | An imaging output or sidecar could alias the source. | Imaging rejects source aliases before writing and locks the output while active. |
 | Imaging and carving could resume against stale state or a different input. | Version 2 checkpoints bind the operation to the source and its configuration. Imaging binds the destination and byte range, synchronizes written data, then atomically publishes the checkpoint. Carving also checks its options and the saved outputs. |
 | ext4 reported overwritten contents as recovered. | ext4 candidate exports are reported as `unverified` with `recovered: false`. Currently allocated extents are skipped, and unwritten extents are exported as logical zeros. |
 | A deleted ext4 filename could disappear from the live directory or conflict with stale directory bytes. | Unearth checks committed, checksummed JBD2 v3 directory and inode evidence. It prefers the journal name over stale directory bytes and suppresses ambiguous paths. |
 | FAT, NTFS and exFAT could publish incomplete files. | A short read discards the staged file and records a skipped export. |
-| The installer could select upstream instead of the repaired fork. | The fork installer defaults to building the repair branch and accepts `UNEARTH_REF` to pin the qualified commit. |
+| The installer could select upstream instead of the repaired fork. | The fork installer defaults to building `main` and accepts `UNEARTH_REF` to pin the qualified commit. |
 
-## Verification
+## Verification on main
+
+- [Full CI on main](https://github.com/ManethonSega/Unearth/actions/workflows/ci.yml?query=branch%3Amain)
+- [ext4 qualification on main](https://github.com/ManethonSega/Unearth/actions/workflows/xel-ext4.yml?query=branch%3Amain)
+
+## Original repair-branch qualification
 
 - **Full CI.** 554 tests passed with zero failures or ignored tests. Formatting, Clippy and the memory profiling example check passed. [GitHub Actions run](https://github.com/ManethonSega/Unearth/actions/runs/50851957402)
 - **Kernel ext4 journal fixtures.** All nine cases passed and every input image hash stayed unchanged. On the unmodified kernel-created fixture, the live directory entry had been wiped. Unearth exported `journal.txt` with its original name and all 8,192 bytes matched the known fixture payload. The controls covered retained and conflicting names, overwritten free blocks, allocated blocks, a missing journal, a missing commit, a corrupted journal directory block and an inode-generation mismatch. [Qualification run](https://github.com/ManethonSega/Unearth/actions/runs/50851957425)

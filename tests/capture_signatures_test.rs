@@ -70,7 +70,7 @@ fn make_pcap(be: bool, records: &[Vec<u8>]) -> Vec<u8> {
 fn pcapng_block(be: bool, btype: u32, body: &[u8]) -> Vec<u8> {
     let w32 = |x: u32| if be { x.to_be_bytes() } else { x.to_le_bytes() };
     let mut padded = body.to_vec();
-    while padded.len() % 4 != 0 {
+    while !padded.len().is_multiple_of(4) {
         padded.push(0);
     }
     let total = 12 + padded.len() as u32;

@@ -23,7 +23,7 @@ fn recovered(src: &Source, out: &std::path::Path, names: &[&str]) -> u64 {
     recover::detect(src).unwrap()[0]
         .recover_deleted(src, out, &opts)
         .unwrap()
-        .recovered
+        .unverified
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn recovered_excluding(src: &Source, out: &std::path::Path, exclude: &[&str]) ->
     recover::detect(src).unwrap()[0]
         .recover_deleted(src, out, &opts)
         .unwrap()
-        .recovered
+        .unverified
 }
 
 #[test]
