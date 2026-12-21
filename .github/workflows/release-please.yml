@@ -1,6 +1,6 @@
 # Automated releases from Conventional Commits (https://www.conventionalcommits.org).
 #
-# On every push to main, release-please maintains a rolling "release PR" that
+# With release bot credentials, pushes to main maintain a rolling "release PR" that
 # accumulates the next version's changelog and version bumps (Cargo.toml,
 # Cargo.lock, the Claude Code plugin manifests). Merging that PR creates the
 # v* tag and the GitHub Release. release-please runs on a token from the release
@@ -22,10 +22,22 @@ jobs:
     name: Release PR / tag
     runs-on: ubuntu-latest
     steps:
-      # Pushes and PRs made with GITHUB_TOKEN trigger no workflows, so bot PRs
-      # never got their required checks. A token from the release bot GitHub App
-      # acts as the App, and its pushes trigger CI like anyone else's.
+      - name: Check release bot configuration
+        id: release-bot
+        env:
+          RELEASE_BOT_CLIENT_ID: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          RELEASE_BOT_PRIVATE_KEY: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+        run: |
+          if [ -n "$RELEASE_BOT_CLIENT_ID" ] && [ -n "$RELEASE_BOT_PRIVATE_KEY" ]; then
+            echo 'configured=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'configured=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::Automated releases require the RELEASE_BOT_CLIENT_ID variable and RELEASE_BOT_PRIVATE_KEY secret.'
+          fi
+
+      # Use the release bot GitHub App so release tags trigger the build workflow.
       - name: Mint a release bot token
+        if: steps.release-bot.outputs.configured == 'true'
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
@@ -36,6 +48,7 @@ jobs:
           permission-issues: write
 
       - uses: googleapis/release-please-action@v5
+        if: steps.release-bot.outputs.configured == 'true'
         id: release
         with:
           token: ${{ steps.app-token.outputs.token }}
