@@ -615,8 +615,10 @@ impl Volume {
         let Some(inode) = self.read_inode(src, self.journal_inum)? else {
             return Ok(Vec::new());
         };
-        let count = reg_size(&inode).div_ceil(self.block_size);
-        if count == 0 || count > MAX_JOURNAL_BLOCKS || !inode_has_blockmap(&inode) {
+        let count = reg_size(&inode)
+            .div_ceil(self.block_size)
+            .min(MAX_JOURNAL_BLOCKS);
+        if count == 0 || !inode_has_blockmap(&inode) {
             return Ok(Vec::new());
         }
         self.map_blocks(src, &inode, count)

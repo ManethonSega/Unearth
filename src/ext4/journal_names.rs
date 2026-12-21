@@ -3,7 +3,8 @@
 use super::{
     be32, inode_dtime, inode_generation, inode_has_blockmap, inode_links, inode_mode,
     sanitize_component, Source, Volume, JBD2_DESCRIPTOR_BLOCK, JBD2_FLAG_LAST_TAG,
-    JBD2_FLAG_SAME_UUID, JBD2_INCOMPAT_64BIT, JBD2_INCOMPAT_CSUM_V3, JBD2_MAGIC, MODE_FMT, MODE_REG,
+    JBD2_FLAG_SAME_UUID, JBD2_INCOMPAT_64BIT, JBD2_INCOMPAT_CSUM_V3, JBD2_MAGIC, MODE_FMT,
+    MODE_REG,
 };
 use anyhow::{bail, Result};
 use std::collections::{btree_map::Entry, BTreeMap, HashMap, HashSet};
@@ -277,14 +278,21 @@ pub(super) fn find(
     directories: &DirectoryBlocks,
     known_names: &BTreeMap<u32, PathBuf>,
 ) -> Result<Vec<Candidate>> {
+    eprintln!("journal-debug: directory leaves {}", directories.0.len());
     if directories.0.is_empty() {
         return Ok(Vec::new());
     }
     let Some(journal) = Journal::open(volume, source)? else {
+        eprintln!("journal-debug: journal header rejected");
         return Ok(Vec::new());
     };
     let mut names = BTreeMap::<u32, Option<HistoricalName>>::new();
     journal.scan(|transaction| {
+        eprintln!(
+            "journal-debug: committed transaction {} ({} tags)",
+            transaction.sequence,
+            transaction.tags.len()
+        );
         for (ino, candidate) in names_in_transaction(&journal, transaction, directories)? {
             if known_names.contains_key(&ino) {
                 continue;
@@ -336,14 +344,19 @@ fn find_extent_history(
         return Ok(());
     }
     journal.scan(|transaction| {
-        if !transaction.tags.keys().any(|block| targets.contains_key(block))
+        if !transaction
+            .tags
+            .keys()
+            .any(|block| targets.contains_key(block))
             || !journal.valid_payloads(transaction)?
         {
             return Ok(());
         }
         let seed = crc32c(journal.seed, &transaction.sequence.to_be_bytes());
         for (block, tag) in &transaction.tags {
-            let Some(entries) = targets.get(block).filter(|_| !transaction.revoked.contains(block))
+            let Some(entries) = targets
+                .get(block)
+                .filter(|_| !transaction.revoked.contains(block))
             else {
                 continue;
             };
@@ -359,9 +372,10 @@ fn find_extent_history(
                     continue;
                 };
                 if older(transaction.sequence, name.first_sequence)
-                    || name.extent_inode.as_ref().is_some_and(|(sequence, _)| {
-                        !older(*sequence, transaction.sequence)
-                    })
+                    || name
+                        .extent_inode
+                        .as_ref()
+                        .is_some_and(|(sequence, _)| !older(*sequence, transaction.sequence))
                     || !allocated_inode(inode, name.generation)
                     || !inode_has_blockmap(inode)
                     || super::reg_size(inode) == 0
@@ -386,6 +400,10 @@ fn names_in_transaction(
         .filter_map(|block| directories.0.get(block).map(|directory| (block, directory)))
         .filter(|(block, _)| !transaction.revoked.contains(*block))
         .collect();
+    eprintln!(
+        "journal-debug: matching directory blocks {}",
+        directories_in_transaction.len()
+    );
     if directories_in_transaction.is_empty() || !journal.valid_payloads(transaction)? {
         return Ok(Vec::new());
     }
@@ -395,11 +413,14 @@ fn names_in_transaction(
         let Some(data) = journal.checked_payload(&transaction.tags[number], sequence_seed)? else {
             continue;
         };
-        let Some(entries) = directory_leaf(&data, directory.checksum_seed).and_then(regular_entries)
+        let Some(entries) =
+            directory_leaf(&data, directory.checksum_seed).and_then(regular_entries)
         else {
+            eprintln!("journal-debug: historical directory leaf rejected");
             continue;
         };
         for (ino, name) in entries {
+            eprintln!("journal-debug: checking inode {ino}");
             if let Some(generation) = matching_generation(journal, transaction, sequence_seed, ino)?
             {
                 names.push((
@@ -427,7 +448,10 @@ fn matching_generation(
     let Some((block, offset)) = volume.inode_block(ino) else {
         return Ok(None);
     };
-    let Some(tag) = transaction.tags.get(&block).filter(|_| !transaction.revoked.contains(&block))
+    let Some(tag) = transaction
+        .tags
+        .get(&block)
+        .filter(|_| !transaction.revoked.contains(&block))
     else {
         return Ok(None);
     };

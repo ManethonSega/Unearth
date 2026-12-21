@@ -112,14 +112,25 @@ def make_fixture(base):
 
     journal_path = base / "kernel-journal.bin"
     debugfs(image, f"dump <8> {journal_path}")
+    superblock = read_at(image, 1024, 1024)
+    compat, incompat, ro_compat = struct.unpack_from("<III", superblock, 0x5C)
+    fs_seed = (struct.unpack_from("<I", superblock, 0x270)[0]
+               if incompat & 0x2000 else crc32c(superblock[0x68:0x78]))
+    root_stat = debugfs(image, "stat <2>")
+    root_generation = int(re.search(r"Generation:\s+(\d+)", root_stat)[1])
+    dir_seed = crc32c(struct.pack("<II", 2, root_generation), fs_seed)
+    live_dir_crc, = struct.unpack_from("<I", kernel_directory, BLOCK_SIZE - 4)
+    assert crc32c(kernel_directory[:-12], dir_seed) == live_dir_crc
     journal = verify_journal(
-        journal_path.read_bytes(), inode_block, inode_offset, pre_inode, root_block, inode_number
+        journal_path.read_bytes(), inode_block, inode_offset, pre_inode,
+        root_block, inode_number, dir_seed,
     )
     print("JOURNAL_FIXTURE " + json.dumps({
         **journal, "inode": inode_number, "inode_table_block": inode_block,
         "data_blocks": data_blocks, "original_sha256": digest(payload),
         "live_extent_entries": 0, "kernel_kept_name": False,
         "retained_name_control_directory_block": root_block,
+        "ext_features": [compat, incompat, ro_compat, superblock[0x175]],
     }, sort_keys=True), flush=True)
     # Build a paired control that models a filesystem that retains the name in
     # directory slack. Only the directory block comes from the offline deletion.
@@ -142,12 +153,14 @@ def crc32c(data, crc=0xFFFFFFFF):
     return crc
 
 
-def verify_journal(raw, inode_block, inode_offset, pre_inode, dir_block, inode_number):
+def verify_journal(raw, inode_block, inode_offset, pre_inode, dir_block, inode_number, dir_seed):
     # This independent verifier covers the fixture's linear v3 journal.
     assert struct.unpack_from(">II", raw) == (JBD2_MAGIC, 4)
     size, length, first = struct.unpack_from(">III", raw, 0x0C)
     features = struct.unpack_from(">I", raw, 0x28)[0]
     assert size == BLOCK_SIZE and len(raw) >= length * size and features & 0x10
+    j_super_crc, = struct.unpack_from(">I", raw, 0xFC)
+    assert crc32c(raw[:0xFC] + bytes(4) + raw[0x100:1024]) == j_super_crc
     seed = crc32c(raw[0x30:0x40])
 
     def block(index):
@@ -168,10 +181,17 @@ def verify_journal(raw, inode_block, inode_offset, pre_inode, dir_block, inode_n
         matching_directory = None
         found_identity = False
         found_inode = False
+        tags = []
         while position + 16 <= size - 4 and data_index < length:
             low, flags, high, checksum = struct.unpack_from(">IIII", descriptor, position)
             data = block(data_index)
             block_number = (high << 32) | low
+            tags.append({
+                "block": block_number, "flags": flags, "valid": crc32c(
+                    data, crc32c(struct.pack(">I", sequence), seed)
+                ) == checksum,
+                "uuid_matches_header": bool(flags & 2) or raw[0x30:0x40] == descriptor[position + 16:position + 32],
+            })
             inode = data[inode_offset:inode_offset + len(pre_inode)]
             # Compare the live pre-deletion identity and extent root without
             # depending on mutable access timestamps or inode checksums.
@@ -185,6 +205,7 @@ def verify_journal(raw, inode_block, inode_offset, pre_inode, dir_block, inode_n
                 found_inode = inode[4:8] == pre_inode[4:8] and inode[0x28:0x64] == pre_inode[0x28:0x64]
             if block_number == dir_block and not flags & 0x05 and has_name(data, inode_number):
                 assert crc32c(data, crc32c(struct.pack(">I", sequence), seed)) == checksum
+                assert crc32c(data[:-12], dir_seed) == struct.unpack_from("<I", data, size - 4)[0]
                 matching_directory = data_index
             position += 16 + (0 if flags & 2 else 16)
             data_index += 1
@@ -205,7 +226,7 @@ def verify_journal(raw, inode_block, inode_offset, pre_inode, dir_block, inode_n
                 if matching_directory is not None:
                     directory_records[sequence] = {
                         "sequence": sequence, "descriptor": index,
-                        "directory_payload": matching_directory, "commit": commit_index,
+                        "directory_payload": matching_directory, "commit": commit_index, "tags": tags,
                     }
                 break
             if header[0] == JBD2_MAGIC and header[2] != sequence:
@@ -217,6 +238,7 @@ def verify_journal(raw, inode_block, inode_offset, pre_inode, dir_block, inode_n
         "named_transactions": matched, "extent_transactions": extent_records,
         "directory_commits": sorted({record["commit"] for record in directory_records.values()}),
         "directory_payloads": sorted({record["directory_payload"] for record in directory_records.values()}),
+        "journal_features": [features, raw[0x50]],
     }
 
 

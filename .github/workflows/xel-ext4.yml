@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/xel-ext4.yml
       - src/ext4.rs
+      - src/ext4/**
       - src/main.rs
       - src/mcp.rs
       - src/recover.rs
