@@ -77,3 +77,17 @@ the supervisor independently checks grant/identity and must confirm worker
 exit and final checks before accepting output. A 50 ms poll is not a guaranteed
 revocation deadline. Unit test covers aligned/unaligned, repeated, cross-page,
 short-tail, direct bypass and failed-refill behavior.
+
+Final exact candidate commit `42531215e68450bb10534649e7713d43fcafa2f8`:
+[full CI 50884052583](https://github.com/ManethonSega/Unearth/actions/runs/50884052583)
+passed formatting, deny-warnings Clippy, coverage test job and heap example
+Clippy. Fresh local Rust 1.89 suite: 556 passed, zero failed/ignored; Rust 1.89
+all-target check and current local Clippy passed. [Independent ext4 gate
+50884052627](https://github.com/ManethonSega/Unearth/actions/runs/50884052627)
+passed nine kernel-journal controls and original benchmark reporting, plus
+actual NIST correlated candidate Botein.txt exact 712 B with SHA-256
+ff736588517912e854040ac0616ffe966f6cb915fc1fce5247579ac3e6f7d2db and missing-map
+duplicate/allocated/erased refusal. Source hashes unchanged. Original strict
+metadata-only recovery and overwritten-block gate remain negative; no
+unconditional recovery or physical-media claim. The Xel integration pins the
+exact implementation commit; this status-only descendant does not alter it.
