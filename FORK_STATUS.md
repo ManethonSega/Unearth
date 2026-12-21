@@ -1,0 +1,38 @@
+# Xel Unearth fork status
+
+Updated 21 December 2026.
+
+The standalone repair branch is based on Unearth 0.4.1. The default branch
+contains the upstream-derived baseline and this status record. Fork builds and
+the verified installer are available from the repair branch. The fork has no
+published GitHub release. The work remains isolated from Xel USB Importer.
+
+- [Upstream 0.4.1 baseline](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686)
+- [Repair branch](https://github.com/ManethonSega/Unearth/tree/xel/ext4-recovery-0.4.1)
+- [Qualified commit `3d231b3055cf9c1966da67339dbf91ff9aac27e8`](https://github.com/ManethonSega/Unearth/commit/3d231b3055cf9c1966da67339dbf91ff9aac27e8)
+- [Changes from 0.4.1](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...3d231b3055cf9c1966da67339dbf91ff9aac27e8)
+- [Installation at the qualified commit](https://github.com/ManethonSega/Unearth/blob/3d231b3055cf9c1966da67339dbf91ff9aac27e8/README.md#install-the-unearth-fork)
+
+## Findings and repairs
+
+| Finding | Repair on the qualified branch |
+| --- | --- |
+| An imaging output or sidecar could alias the source. | Imaging rejects source aliases before writing and locks the output while active. |
+| Imaging and carving could resume against stale state or a different input. | Version 2 checkpoints bind the operation to the source and its configuration. Imaging binds the destination and byte range, synchronizes written data, then atomically publishes the checkpoint. Carving also checks its options and the saved outputs. |
+| ext4 reported overwritten contents as recovered. | ext4 candidate exports are reported as `unverified` with `recovered: false`. Currently allocated extents are skipped, and unwritten extents are exported as logical zeros. |
+| A deleted ext4 filename could disappear from the live directory or conflict with stale directory bytes. | Unearth checks committed, checksummed JBD2 v3 directory and inode evidence. It prefers the journal name over stale directory bytes and suppresses ambiguous paths. |
+| FAT, NTFS and exFAT could publish incomplete files. | A short read discards the staged file and records a skipped export. |
+| The installer could select upstream instead of the repaired fork. | The fork installer defaults to building the repair branch and accepts `UNEARTH_REF` to pin the qualified commit. |
+
+## Verification
+
+- **Full CI.** 554 tests passed with zero failures or ignored tests. Formatting, Clippy and the memory profiling example check passed. [GitHub Actions run](https://github.com/ManethonSega/Unearth/actions/runs/50851957402)
+- **Kernel ext4 journal fixtures.** All nine cases passed and every input image hash stayed unchanged. On the unmodified kernel-created fixture, the live directory entry had been wiped. Unearth exported `journal.txt` with its original name and all 8,192 bytes matched the known fixture payload. The controls covered retained and conflicting names, overwritten free blocks, allocated blocks, a missing journal, a missing commit, a corrupted journal directory block and an inode-generation mismatch. [Qualification run](https://github.com/ManethonSega/Unearth/actions/runs/50851957425)
+- **Original benchmark.** The updated reporting check passed. The earlier adoption gate remains unmet. The NIST case produced no `Botein.txt` payload, and the overwritten free-block case still exported an unverified candidate. [Benchmark and qualification logs](https://github.com/ManethonSega/Unearth/actions/runs/50851957425)
+- **Installer and Rust compatibility.** The pinned fork build ran successfully, release and source routing were checked with mocks, and `cargo +1.89.0 check --locked --all-targets` passed.
+
+## Remaining limits
+
+- An ext4 journal name depends on surviving, valid metadata for the file and a reachable directory. Verify exported content against a known original hash or another independent reference when available. An overwritten free block can still produce an unverified export.
+- Automatic resume requires an unchanged, identifiable regular-file source and a version 2 checkpoint. Legacy checkpoints and raw-device reads require a fresh run. Raw-device imaging can still record progress.
+- Qualification covered disposable and benchmark images. Physical USB qualification and Xel USB Importer integration remain outside this result.
