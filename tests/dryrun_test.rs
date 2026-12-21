@@ -52,7 +52,8 @@ fn dry_run_reports_without_writing() {
     img[sb + 0x28..sb + 0x2C].copy_from_slice(&32u32.to_le_bytes());
     img[sb + 0x38..sb + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
     img[sb + 0x58..sb + 0x5A].copy_from_slice(&(INODE_SIZE as u16).to_le_bytes());
-    img[sb + 0x60..sb + 0x64].copy_from_slice(&0x0002u32.to_le_bytes());
+    img[sb + 0x60..sb + 0x64].copy_from_slice(&0x0042u32.to_le_bytes()); // FILETYPE | EXTENTS
+    img[2 * BS..2 * BS + 4].copy_from_slice(&3u32.to_le_bytes()); // block bitmap
     img[2 * BS + 8..2 * BS + 12].copy_from_slice(&(ITAB as u32).to_le_bytes());
 
     winode(&mut img, 2, 0x41ED, 3, 0, BS as u32, ROOT as u32);
@@ -69,7 +70,7 @@ fn dry_run_reports_without_writing() {
     img[DATA * BS..DATA * BS + payload.len()].copy_from_slice(payload);
     wd(&mut img, ROOT, 0, 2, 12, ".", 2);
     wd(&mut img, ROOT, 12, 2, (BS - 12) as u16, "..", 2);
-    wd(&mut img, ROOT, 28, 11, 24, "ghost.bin", 1);
+    wd(&mut img, ROOT, 24, 11, 20, "ghost.bin", 1);
 
     let tmp = tempfile::tempdir().unwrap();
     let img_path = tmp.path().join("disk.img");
@@ -89,11 +90,11 @@ fn dry_run_reports_without_writing() {
     };
     let stats = vol.recover_deleted(&source, &out_dir, &opts).unwrap();
 
-    // Reported as recoverable...
-    assert_eq!(stats.recovered, 1);
+    assert_eq!(stats.recovered, 0);
+    assert_eq!(stats.unverified, 1);
     assert_eq!(stats.files.len(), 1);
     assert_eq!(stats.files[0].path.to_string_lossy(), "ghost.bin");
-    assert!(stats.files[0].recovered);
-    // ...but nothing actually written to disk.
+    assert_eq!(stats.files[0].status(), "unverified");
+    assert!(stats.files[0].sha256.is_none());
     assert!(!out_dir.join("ghost.bin").exists());
 }
