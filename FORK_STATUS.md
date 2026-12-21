@@ -114,3 +114,5 @@ This comparison measures one sparse layout. The 512 MiB search ceiling and
 single-block text scope remain in place.
 
 [Reproduction commands](tests/xel/README.md#independent-content-correlation-benchmark)
+
+Hosted verification of [`0f2d156`](https://github.com/ManethonSega/Unearth/commit/0f2d156293c65b3c21319503bb6d631afb4892e1) passed [full CI](https://github.com/ManethonSega/Unearth/actions/runs/50887712093) with 555 tests and zero failures or ignored tests. The [ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/50887712068) passed all ten generated-image cases, nine kernel journal cases, and the public NIST exact-content and three negative controls. The original metadata-only qualification still reports its separate recovery limits.
