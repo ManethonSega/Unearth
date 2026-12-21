@@ -79,7 +79,7 @@ impl Source {
     pub fn from_broker(size: u64) -> Result<Self> {
         use std::os::fd::AsFd;
         use std::os::unix::fs::FileTypeExt;
-        if !(512..=4 * 1024u64.pow(4)).contains(&size) || size % 512 != 0 {
+        if !(512..=4 * 1024u64.pow(4)).contains(&size) || !size.is_multiple_of(512) {
             bail!("invalid broker size");
         }
         let file = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
