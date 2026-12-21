@@ -79,10 +79,12 @@ fn recovers_via_journal_when_live_inode_zeroed() {
     img[sb + 0x28..sb + 0x2C].copy_from_slice(&INODES_PER_GROUP.to_le_bytes());
     img[sb + 0x38..sb + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes()); // magic
     img[sb + 0x58..sb + 0x5A].copy_from_slice(&(INODE_SIZE as u16).to_le_bytes());
-    img[sb + 0x60..sb + 0x64].copy_from_slice(&0x0002u32.to_le_bytes()); // FILETYPE
+    img[sb + 0x5C..sb + 0x60].copy_from_slice(&0x0004u32.to_le_bytes()); // HAS_JOURNAL
+    img[sb + 0x60..sb + 0x64].copy_from_slice(&0x0042u32.to_le_bytes()); // FILETYPE | EXTENTS
     img[sb + 0xE0..sb + 0xE4].copy_from_slice(&8u32.to_le_bytes()); // s_journal_inum
 
-    // Group descriptor: inode table at block 5.
+    // Group descriptor: block bitmap and inode table.
+    img[2 * BS..2 * BS + 4].copy_from_slice(&3u32.to_le_bytes());
     img[2 * BS + 8..2 * BS + 12].copy_from_slice(&(ITAB as u32).to_le_bytes());
 
     let payload: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
@@ -120,7 +122,7 @@ fn recovers_via_journal_when_live_inode_zeroed() {
     // Root directory: ".", "..", and a stale entry for the deleted file.
     wd(&mut img, ROOT_DIR, 0, 2, 12, ".", 2);
     wd(&mut img, ROOT_DIR, 12, 2, (BS - 12) as u16, "..", 2);
-    wd(&mut img, ROOT_DIR, 28, 11, 24, "secret.txt", 1);
+    wd(&mut img, ROOT_DIR, 24, 11, 20, "secret.txt", 1);
 
     // --- Journal contents ---
     // Block 0 of the journal: jbd2 superblock.
@@ -167,7 +169,7 @@ fn recovers_via_journal_when_live_inode_zeroed() {
     let vol = ext4::Volume::parse(&source, 0).unwrap();
 
     // Sanity: the live inode really is unrecoverable on its own.
-    let live_only = vol
+    let preview = vol
         .recover_deleted(
             &source,
             &tmp.path().join("none"),
@@ -182,13 +184,14 @@ fn recovers_via_journal_when_live_inode_zeroed() {
             },
         )
         .unwrap();
-    // (Dry run still counts it because journal recovery supplies the inode.)
-    assert_eq!(live_only.recovered, 1);
+    assert_eq!(preview.recovered, 0);
+    assert_eq!(preview.unverified, 1);
 
     let stats = vol
         .recover_deleted(&source, &out_dir, &RecoverOptions::default())
         .unwrap();
-    assert_eq!(stats.recovered, 1, "should recover via the journal");
+    assert_eq!(stats.recovered, 0);
+    assert_eq!(stats.unverified, 1, "candidate comes from the journal");
     assert_eq!(
         std::fs::read(out_dir.join("secret.txt")).unwrap(),
         payload,

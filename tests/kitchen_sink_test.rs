@@ -391,7 +391,8 @@ fn undeletes_two_filesystems_on_one_gpt_disk() {
     let volumes = recover::detect(&source).unwrap();
     assert_eq!(volumes.len(), 2, "GPT exposes both volumes");
 
-    let mut total = 0u64;
+    let mut recovered = 0u64;
+    let mut unverified = 0u64;
     for (i, vol) in volumes.iter().enumerate() {
         let stats = vol
             .recover_deleted(
@@ -400,9 +401,11 @@ fn undeletes_two_filesystems_on_one_gpt_disk() {
                 &RecoverOptions::default(),
             )
             .unwrap();
-        total += stats.recovered;
+        recovered += stats.recovered;
+        unverified += stats.unverified;
     }
-    assert_eq!(total, 2, "one deleted file recovered from each filesystem");
+    assert_eq!(recovered, 1, "FAT recovery");
+    assert_eq!(unverified, 1, "ext4 candidate");
 
     // Both files come back with their original contents.
     let found: Vec<Vec<u8>> = walkdir(&out);

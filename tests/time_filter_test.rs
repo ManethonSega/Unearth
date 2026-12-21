@@ -24,7 +24,7 @@ fn source_with_mtime(mtime: u32) -> (tempfile::TempDir, Source) {
 
 fn recovered_count(src: &Source, out: &std::path::Path, opts: &RecoverOptions) -> u64 {
     let vols = recover::detect(src).unwrap();
-    vols[0].recover_deleted(src, out, opts).unwrap().recovered
+    vols[0].recover_deleted(src, out, opts).unwrap().unverified
 }
 
 #[test]
