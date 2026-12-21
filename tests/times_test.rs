@@ -78,7 +78,8 @@ fn restores_modification_time() {
     img[sb + 0x28..sb + 0x2C].copy_from_slice(&INODES_PER_GROUP.to_le_bytes());
     img[sb + 0x38..sb + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
     img[sb + 0x58..sb + 0x5A].copy_from_slice(&(INODE_SIZE as u16).to_le_bytes());
-    img[sb + 0x60..sb + 0x64].copy_from_slice(&0x0002u32.to_le_bytes());
+    img[sb + 0x60..sb + 0x64].copy_from_slice(&0x0042u32.to_le_bytes()); // FILETYPE | EXTENTS
+    img[2 * BS..2 * BS + 4].copy_from_slice(&3u32.to_le_bytes()); // block bitmap
     img[2 * BS + 8..2 * BS + 12].copy_from_slice(&(INODE_TABLE_BLOCK as u32).to_le_bytes());
 
     // Root dir (live) and a deleted file with a known mtime.
@@ -107,7 +108,7 @@ fn restores_modification_time() {
 
     write_dirent(&mut img, ROOT_DIR_BLOCK, 0, 2, 12, ".", 2);
     write_dirent(&mut img, ROOT_DIR_BLOCK, 12, 2, (BS - 12) as u16, "..", 2);
-    write_dirent(&mut img, ROOT_DIR_BLOCK, 28, 11, 24, "dated.bin", 1); // stale (after "..")
+    write_dirent(&mut img, ROOT_DIR_BLOCK, 24, 11, 20, "dated.bin", 1); // stale (after "..")
 
     let tmp = tempfile::tempdir().unwrap();
     let img_path = tmp.path().join("disk.img");
@@ -123,7 +124,8 @@ fn restores_modification_time() {
             &unearth::recover::RecoverOptions::default(),
         )
         .unwrap();
-    assert_eq!(stats.recovered, 1);
+    assert_eq!(stats.recovered, 0);
+    assert_eq!(stats.unverified, 1);
 
     let meta = std::fs::metadata(out_dir.join("dated.bin")).unwrap();
     let modified = meta.modified().unwrap();

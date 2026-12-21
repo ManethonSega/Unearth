@@ -1,0 +1,60 @@
+name: Xel ext4 qualification
+on:
+  push:
+    branches: [main, xel/ext4-recovery-0.4.1]
+    paths:
+      - .github/workflows/xel-ext4.yml
+      - Cargo.lock
+      - Cargo.toml
+      - install.sh
+      - src/ext4.rs
+      - src/ext4/**
+      - src/main.rs
+      - src/mcp.rs
+      - src/recover.rs
+      - tests/ext4_test.rs
+      - tests/xel/**
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test the exact checkout
+        run: |
+          python3 tests/xel/check_fork_installer.py
+          cargo test --locked --lib ext4::tests
+          cargo test --locked --test ext4_test
+          cargo build --locked --release --bin unearth
+          target/release/unearth --version
+      - name: Run original benchmark and verify classification
+        run: |
+          set -o pipefail
+          mkdir -p evidence
+          curl --fail --silent --show-error --location --max-time 60 --max-filesize 2277386 \
+            --output "$RUNNER_TEMP/dfr-01-ext.dd.bz2" https://cfreds-archive.nist.gov/dfr-images/dfr-01-ext.dd.bz2
+          docker pull ubuntu:24.04
+          # Exit 2 is the unchanged benchmark's negative qualification, with
+          # the public NIST case and the strict no-output rule for overwrite.
+          result=0
+          python3 tests/xel/qualify_unearth_candidate.py target/release/unearth "$RUNNER_TEMP/dfr-01-ext.dd.bz2" \
+            | tee evidence/original.jsonl || result=$?
+          if [ "$result" != 0 ] && [ "$result" != 2 ]; then exit "$result"; fi
+          python3 tests/xel/check_benchmark_report.py evidence/original.jsonl
+      - name: Verify the kernel ext4 journal fixture and recovery outcomes
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          mkdir -p evidence
+          python3 tests/xel/qualify_journal_recovery.py target/release/unearth | tee evidence/journal.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ext4-qualification-evidence
+          path: evidence/
+          if-no-files-found: warn

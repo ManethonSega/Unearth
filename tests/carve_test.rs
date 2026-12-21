@@ -180,7 +180,7 @@ fn footer_search_terminates_without_a_footer() {
     let out = tmp.path().join("out");
 
     let mut data = vec![0xFF, 0xD8, 0xFF, 0xE0]; // JPEG SOI, no EOI anywhere
-    data.extend(std::iter::repeat(0x00).take(5000));
+    data.extend(std::iter::repeat_n(0x00, 5000));
     std::fs::write(&img, &data).unwrap();
 
     let source = Source::open(&img).unwrap();

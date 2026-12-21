@@ -691,11 +691,11 @@ mod tests {
     fn cpio_hex_field_check() {
         // newc magic + all-hex fields is valid.
         let mut good = b"070701".to_vec();
-        good.extend(std::iter::repeat(b'0').take(104));
+        good.extend(std::iter::repeat_n(b'0', 104));
         assert_eq!(validate(sig("cpio"), &good), Validity::Valid);
         // The CRC variant magic is accepted too.
         let mut crc = b"070702".to_vec();
-        crc.extend(std::iter::repeat(b'A').take(104));
+        crc.extend(std::iter::repeat_n(b'A', 104));
         assert_eq!(validate(sig("cpio"), &crc), Validity::Valid);
         // A non-hex byte in the header is rejected.
         let mut bad = good.clone();

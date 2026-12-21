@@ -15,8 +15,9 @@ plugin.
   `.claude-plugin/marketplace.json` and `.release-please-manifest.json`. release-please bumps all of them
   from `release-please-config.json`; never edit one by hand.
 - Test fixtures are built in code (`tests/common/mod.rs`), not committed or made with `mkfs`.
-- `Cargo.toml` pins `rust-version = "1.75"` and `edition = "2021"`. There is no `rust-toolchain.toml`: CI
-  uses the runner's stable toolchain, so the 1.75 floor is not tested.
+- `Cargo.toml` pins `rust-version = "1.89"` and `edition = "2021"`. There is no `rust-toolchain.toml`.
+  CI uses the runner's stable toolchain. Check the Rust version floor with
+  `cargo +1.89.0 check --locked --all-targets`.
 
 ## Build and test
 
@@ -49,8 +50,8 @@ profiling run. Release builds use `cargo build --release --locked` (`release.yml
   `Unknown` (accepted) when unsure. More specific `SIGNATURES` entries go before a generic one with the
   same magic. New types and filesystems follow `CONTRIBUTING.md`.
 - Every recovered file goes through `hash::HashingWriter` so the manifest carries its SHA-256.
-- Dependencies stay minimal: `clap`, `clap_complete`, `anyhow`, `indicatif`. The JSON parser, SHA-256 and
-  MCP server are hand-written on purpose; do not add a crate for them.
+- Runtime dependencies stay minimal. `same-file` and `tempfile` support output safety checks and
+  staging. The JSON parser, SHA-256 and MCP server are hand-written on purpose; do not add a crate for them.
 - `ARCHITECTURE.md` and `CONTRIBUTING.md` are the longer references. Update them when a module is added.
 
 <!-- org-core:start sha256=08a88996bc9165f888fc0260607cfd0670cae128c323e16707c6b452ee66222d (generated from docker-nuc scripts/agents-md/org-core-personal.md; do not edit here) -->

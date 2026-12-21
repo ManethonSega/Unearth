@@ -40,7 +40,7 @@ fn write_boot(img: &mut [u8]) {
 
 /// Pad an attribute to a multiple of 8 bytes.
 fn pad8(mut a: Vec<u8>) -> Vec<u8> {
-    while a.len() % 8 != 0 {
+    while !a.len().is_multiple_of(8) {
         a.push(0);
     }
     a
@@ -360,4 +360,37 @@ fn recovers_deleted_ntfs_files() {
         std::fs::read(out_dir.join("Docs").join("notes.txt")).unwrap(),
         notes
     );
+}
+
+#[test]
+fn short_nonresident_copy_is_skipped_without_an_export() {
+    let file_lcn = 36;
+    let mut img = vec![0u8; cluster_byte(file_lcn + 1)];
+    write_boot(&mut img);
+    let mft_runs = [0x11u8, MFT_RECORDS as u8 * 2, MFT_CLUSTER as u8, 0];
+    let mft = build_record(
+        FLAG_IN_USE,
+        &[data_nonresident((MFT_RECORDS * RECORD) as u64, &mft_runs)],
+    );
+    img[mft_byte(0)..mft_byte(0) + RECORD].copy_from_slice(&mft);
+    let file = build_record(
+        0,
+        &[
+            filename_attr("partial.bin", 5, 1),
+            data_nonresident(700, &[0x11, 2, file_lcn as u8, 0]),
+        ],
+    );
+    img[mft_byte(6)..mft_byte(6) + RECORD].copy_from_slice(&file);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("partial.img");
+    let out = tmp.path().join("out");
+    std::fs::write(&input, img).unwrap();
+    let source = Source::open(&input).unwrap();
+    let volume = unearth::ntfs::Volume::parse(&source, 0).unwrap();
+    let stats = volume
+        .recover_deleted(&source, &out, &recover::RecoverOptions::default())
+        .unwrap();
+    assert_eq!((stats.recovered, stats.skipped), (0, 1));
+    assert_eq!(std::fs::read_dir(out).unwrap().count(), 0);
 }

@@ -24,7 +24,7 @@ device or image is always accessed **read-only**.
 | `fat`              | FAT12/16/32 undelete. |
 | `exfat`            | exFAT undelete. |
 | `ntfs`             | NTFS undelete (MFT + data runs). |
-| `ext4`            | ext2/3/4 undelete, including jbd2 journal recovery. |
+| `ext4`            | ext2/3/4 undelete and candidate classification. `ext4::journal_names` reconstructs deleted names and extent evidence from committed, checksummed JBD2 v3 transactions. |
 | `hfsplus`          | HFS+/HFSX undelete by scanning catalog B-tree leaf-node free space for stale file records (the catalog-slack analogue of ext directory-slack recovery). |
 | `apfs`             | APFS container **detection** only (for `info`/`list_volumes`); deleted objects are reclaimed by the copy-on-write design, so metadata undelete is not tractable — carving is the fallback. |
 | other backends     | `btrfs`, `refs`, `xfs`, `f2fs`, `reiserfs`, `jfs`, `nilfs2`, `gfs2`, `ocfs2`, `minix`, `bcachefs`, `befs`, `ufs`, `erofs`, `cramfs`, `romfs`, `hfs`, `udf`, `iso9660`, `swap` and the `lvm`, `mdraid` and `encrypted` containers: each a `Volume` variant in `recover`, the same shape as the backends above. `partition` and `custom` hold partition-table parsing and runtime custom carvers. |

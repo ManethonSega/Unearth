@@ -205,7 +205,9 @@ impl Volume {
             return None;
         }
         let units: Vec<u16> = content
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let name: String = char::decode_utf16(units)
@@ -380,9 +382,7 @@ impl Volume {
             }
             let times = (parsed.mtime, parsed.atime);
             match self.write_file(src, out_dir, &rel, &data, times) {
-                Ok((written, digest)) if written > 0 || data.size == 0 => {
-                    stats.record_recovered(rel, data.size, Some(digest))
-                }
+                Ok((path, digest)) => stats.record_recovered(path, data.size, Some(digest)),
                 _ => stats.record_skipped(rel, data.size),
             }
         }
@@ -397,23 +397,20 @@ impl Volume {
         rel: &Path,
         data: &DataAttr,
         times: (Option<std::time::SystemTime>, Option<std::time::SystemTime>),
-    ) -> Result<(u64, [u8; 32])> {
+    ) -> Result<(PathBuf, [u8; 32])> {
         let target = unique_path(out_dir, rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let file =
-            fs::File::create(&target).with_context(|| format!("creating {}", target.display()))?;
-        let mut out = HashingWriter::new(file);
+        let parent = target.parent().context("missing output directory")?;
+        let mut out = HashingWriter::new(tempfile::NamedTempFile::new_in(parent)?);
 
-        let written = match &data.kind {
+        match &data.kind {
             DataKind::Resident(bytes) => {
                 out.write_all(bytes)?;
-                bytes.len() as u64
             }
             DataKind::NonResident(runs) => {
                 let mut remaining = data.size;
-                let mut written = 0u64;
                 // Size the copy buffer to the file, capped at 1 MiB.
                 let buf_len = (data.size as usize).clamp(1, 1024 * 1024);
                 let mut buf = vec![0u8; buf_len];
@@ -445,7 +442,7 @@ impl Volume {
                                 let want = (left as usize).min(buf.len());
                                 let n = src.read_at(pos, &mut buf[..want])?;
                                 if n == 0 {
-                                    break;
+                                    bail!("short NTFS data run");
                                 }
                                 out.write_all(&buf[..n])?;
                                 pos += n as u64;
@@ -454,16 +451,11 @@ impl Volume {
                         }
                         Some(_) => break, // negative absolute LCN: corrupt
                     }
-                    written += take;
                     remaining -= take;
                 }
-                written
             }
         };
-        out.flush().ok();
-        let (out, digest) = out.into_parts();
-        crate::times::apply(&out, times.0, times.1);
-        Ok((written, digest))
+        crate::recover::publish_file(out, data.size, out_dir, &target, times)
     }
 
     /// Resolve a deleted file's path by climbing parent directory records.
@@ -666,7 +658,9 @@ fn parse_file_name(attr: &[u8]) -> Option<(String, u64, u8)> {
         return None;
     }
     let units: Vec<u16> = c[0x42..0x42 + name_chars * 2]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| u16::from_le_bytes([p[0], p[1]]))
         .collect();
     let name = String::from_utf16_lossy(&units);

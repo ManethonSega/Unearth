@@ -50,9 +50,9 @@ fn tar_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
         v.extend_from_slice(&tar_header(name, data.len()));
         v.extend_from_slice(data);
         let pad = (512 - data.len() % 512) % 512;
-        v.extend(std::iter::repeat(0u8).take(pad));
+        v.extend(std::iter::repeat_n(0u8, pad));
     }
-    v.extend(std::iter::repeat(0u8).take(1024)); // end-of-archive marker
+    v.extend(std::iter::repeat_n(0u8, 1024)); // end-of-archive marker
     v
 }
 

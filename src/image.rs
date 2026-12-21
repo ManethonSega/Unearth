@@ -18,10 +18,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::carver::ProgressSink;
-use crate::source::Source;
+use crate::source::{
+    check_distinct_paths, existing_file, file_stamp, reject_alias, replace_checkpoint, Source,
+};
 
 /// How much we attempt to read (and write) per iteration.
 const IMAGE_CHUNK: usize = 4 * 1024 * 1024; // 4 MiB
@@ -108,6 +110,9 @@ pub struct ImageStats {
 pub trait BlockSource {
     fn size(&self) -> u64;
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize>;
+    fn backing_file(&self) -> Option<&File> {
+        None
+    }
 }
 
 impl BlockSource for Source {
@@ -117,6 +122,9 @@ impl BlockSource for Source {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
         Source::read_at(self, offset, buf).map_err(|e| std::io::Error::other(e.to_string()))
     }
+    fn backing_file(&self) -> Option<&File> {
+        Some(self.file())
+    }
 }
 
 /// Copy `src` to `opts.output`, tolerating unreadable sectors.
@@ -125,28 +133,10 @@ pub fn image<S: BlockSource>(
     opts: &ImageOptions,
     progress: &dyn ProgressSink,
 ) -> Result<ImageStats> {
-    let sector = opts.sector_size.max(1);
+    let sector = opts.sector_size.clamp(1, IMAGE_CHUNK as u64);
     let end = opts.end.unwrap_or(src.size()).min(src.size());
     let start = opts.start.min(end);
     let total = end - start;
-
-    // Resume from a prior map, if asked and one exists. A corrupt or stale map
-    // is treated as "start over" (always safe — at worst it re-copies).
-    let resume_path = if opts.resume {
-        opts.map.as_ref().filter(|p| p.exists())
-    } else {
-        None
-    };
-    let resuming = resume_path.is_some();
-    let mut bad: Vec<(u64, u64)> = Vec::new();
-    let mut resume_from = start;
-    if let Some(path) = resume_path {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("reading image map {}", path.display()))?;
-        let saved = parse_map(&text);
-        resume_from = saved.pos.clamp(start, end);
-        bad = saved.bad; // carry forward earlier unreadable regions
-    }
 
     if let Some(parent) = opts.output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -154,20 +144,74 @@ pub fn image<S: BlockSource>(
                 .with_context(|| format!("creating image dir {}", parent.display()))?;
         }
     }
-    // On resume keep the existing image; otherwise start a fresh (truncated) one.
-    let mut out = if resuming {
-        OpenOptions::new()
-            .write(true)
-            .open(&opts.output)
-            .with_context(|| format!("opening image {}", opts.output.display()))?
+    if let Some(map) = &opts.map {
+        check_distinct_paths(&opts.output, map)?;
+        if let (Some(source), Some(sidecar)) = (src.backing_file(), existing_file(map)?) {
+            reject_alias(source, &sidecar)?;
+        }
+    }
+    if let (Some(source), Some(target)) = (src.backing_file(), existing_file(&opts.output)?) {
+        reject_alias(source, &target)?;
+    }
+    let source_stamp = src.backing_file().and_then(|file| file_stamp(file).ok());
+    let checkpoint = Checkpoint {
+        map: opts.map.as_deref(),
+        source: src.backing_file(),
+        source_stamp: source_stamp.as_deref(),
+        start,
+        end,
+    };
+    let saved = if opts.resume {
+        let path = checkpoint.map.context("resume requires a map")?;
+        if checkpoint.source_stamp.is_none() {
+            bail!("safe resume requires an identifiable regular-file source");
+        }
+        Some(parse_map(&fs::read_to_string(path)?, start, end)?)
     } else {
-        File::create(&opts.output)
-            .with_context(|| format!("creating image {}", opts.output.display()))?
+        None
+    };
+    // Validate the actual opened handle before truncating or copying.
+    let mut out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(!opts.resume)
+        .truncate(false)
+        .open(&opts.output)
+        .with_context(|| format!("opening image {}", opts.output.display()))?;
+    if !out.metadata()?.is_file() {
+        bail!("image destination must be a regular file");
+    }
+    out.try_lock()
+        .context("locking image output for exclusive use")?;
+    if let Some(source) = src.backing_file() {
+        reject_alias(source, &out)?;
+    }
+    if let Some(map) = checkpoint.map {
+        if let Some(sidecar) = existing_file(map)? {
+            reject_alias(&out, &sidecar)?;
+        }
+    }
+    let (resume_from, mut bad) = match saved {
+        Some(saved) => {
+            if Some(saved.source.as_str()) != checkpoint.source_stamp
+                || saved.output != file_stamp(&out)?
+                || out.metadata()?.len() != total
+            {
+                bail!("image map does not match the source or the saved output");
+            }
+            (saved.pos, saved.bad)
+        }
+        None => {
+            out.set_len(0)?;
+            (start, Vec::new())
+        }
     };
     // Size the file up front so skipped (sparse) and unreadable regions become
     // real holes that read back as zero.
-    out.set_len(total)
-        .with_context(|| format!("sizing image {}", opts.output.display()))?;
+    if !opts.resume {
+        out.set_len(total)
+            .with_context(|| format!("sizing image {}", opts.output.display()))?;
+    }
 
     let mut stats = ImageStats {
         bytes_total: total,
@@ -185,9 +229,9 @@ pub fn image<S: BlockSource>(
             stats.cancelled = true;
             break;
         }
-        let want = ((end - abs) as usize).min(IMAGE_CHUNK);
+        let want = (end - abs).min(IMAGE_CHUNK as u64) as usize;
         match src.read_at(abs, &mut buf[..want]) {
-            Ok(0) => break,
+            Ok(0) => bail!("source ended before the requested imaging range"),
             Ok(n) => {
                 write_region(&mut out, abs - start, &buf[..n], opts.sparse, &mut stats)?;
                 abs += n as u64;
@@ -224,12 +268,9 @@ pub fn image<S: BlockSource>(
         progress.update(abs - start);
 
         // Checkpoint periodically so an abrupt kill loses little progress.
-        if let Some(path) = &opts.map {
-            if abs - last_flush >= MAP_FLUSH_INTERVAL {
-                out.flush().context("flushing image")?;
-                write_map(path, end, abs, &merge_regions(&bad))?;
-                last_flush = abs;
-            }
+        if checkpoint.map.is_some() && abs - last_flush >= MAP_FLUSH_INTERVAL {
+            checkpoint.save(&out, abs, &merge_regions(&bad))?;
+            last_flush = abs;
         }
     }
 
@@ -237,7 +278,15 @@ pub fn image<S: BlockSource>(
     // data on a later attempt. Skipped if the main copy was cancelled.
     if !stats.cancelled && opts.retries > 0 && !bad.is_empty() {
         retry_bad_regions(
-            src, opts, &mut out, sector, start, &mut bad, &mut stats, progress,
+            src,
+            opts,
+            &mut out,
+            sector,
+            start,
+            &mut bad,
+            &mut stats,
+            progress,
+            &checkpoint,
         )?;
     }
 
@@ -246,9 +295,7 @@ pub fn image<S: BlockSource>(
 
     stats.bad_regions = merge_regions(&bad);
     // Always leave an up-to-date map (covers completion and cancellation).
-    if let Some(path) = &opts.map {
-        write_map(path, end, abs, &stats.bad_regions)?;
-    }
+    checkpoint.save(&out, abs, &stats.bad_regions)?;
     Ok(stats)
 }
 
@@ -265,6 +312,7 @@ fn retry_bad_regions<S: BlockSource>(
     bad: &mut Vec<(u64, u64)>,
     stats: &mut ImageStats,
     progress: &dyn ProgressSink,
+    checkpoint: &Checkpoint<'_>,
 ) -> Result<()> {
     let end = opts.end.unwrap_or(src.size()).min(src.size());
     let mut buf = vec![0u8; IMAGE_CHUNK];
@@ -291,7 +339,8 @@ fn retry_bad_regions<S: BlockSource>(
                 let len = sector.min(region_end - pos) as usize;
                 match src.read_at(pos, &mut buf[..len]) {
                     Ok(n) if n > 0 => {
-                        write_region(out, pos - start, &buf[..n], opts.sparse, stats)?;
+                        // Retrying can overwrite bytes already present.
+                        write_region(out, pos - start, &buf[..n], false, stats)?;
                         stats.bytes_zeroed = stats.bytes_zeroed.saturating_sub(n as u64);
                         stats.bytes_recovered_retry += n as u64;
                         recovered_any = true;
@@ -307,10 +356,7 @@ fn retry_bad_regions<S: BlockSource>(
         stats.retry_passes += 1;
         // Persist progress after each pass so a later resume sees the smaller
         // set. The copy is complete, so the high-water mark is `end`.
-        if let Some(path) = &opts.map {
-            out.flush().context("flushing image")?;
-            write_map(path, end, end, &merge_regions(bad))?;
-        }
+        checkpoint.save(out, end, &merge_regions(bad))?;
         if !recovered_any {
             break; // no point trying again if a full pass salvaged nothing
         }
@@ -318,54 +364,93 @@ fn retry_bad_regions<S: BlockSource>(
     Ok(())
 }
 
-/// Parsed contents of a map file: the high-water mark and unreadable regions.
+const MAP_HEADER: &str = "# unearth image map v2";
+
+struct Checkpoint<'a> {
+    map: Option<&'a std::path::Path>,
+    source: Option<&'a File>,
+    source_stamp: Option<&'a str>,
+    start: u64,
+    end: u64,
+}
+
+impl Checkpoint<'_> {
+    fn save(&self, out: &File, pos: u64, bad: &[BadRegion]) -> Result<()> {
+        let Some(path) = self.map else { return Ok(()) };
+        if let (Some(source), Some(stamp)) = (self.source, self.source_stamp) {
+            if file_stamp(source)? != stamp {
+                bail!("source changed during imaging");
+            }
+        }
+        if let Some(sidecar) = existing_file(path)? {
+            if let Some(source) = self.source {
+                reject_alias(source, &sidecar)?;
+            }
+            reject_alias(out, &sidecar)?;
+        }
+        out.sync_all()
+            .context("persisting image before checkpoint")?;
+        let mut text = format!(
+            "{MAP_HEADER}\nsource {}\noutput {}\nstart {}\nend {}\npos {pos}\n",
+            self.source_stamp.unwrap_or("-"),
+            file_stamp(out)?,
+            self.start,
+            self.end
+        );
+        for region in bad {
+            text.push_str(&format!("bad {} {}\n", region.offset, region.len));
+        }
+        replace_checkpoint(path, text.as_bytes())
+            .with_context(|| format!("saving image map {}", path.display()))
+    }
+}
+
 struct ImageMap {
     pos: u64,
     bad: Vec<(u64, u64)>,
+    source: String,
+    output: String,
 }
 
-/// Parse a map file leniently: unknown or malformed lines are ignored so a
-/// partially-written map (e.g. after a crash) is still usable.
-fn parse_map(text: &str) -> ImageMap {
-    let mut pos = 0u64;
+fn parse_map(text: &str, start: u64, end: u64) -> Result<ImageMap> {
+    let mut lines = text.lines();
+    if lines.next() != Some(MAP_HEADER) {
+        bail!("unsupported image map; use a new output and map for a fresh copy");
+    }
+    let mut field = |key| -> Result<&str> {
+        let line = lines.next().context("incomplete image map")?;
+        line.strip_prefix(key).context("invalid image map field")
+    };
+    let source = field("source ")?.to_owned();
+    let output = field("output ")?.to_owned();
+    let saved_start: u64 = field("start ")?.parse()?;
+    let saved_end: u64 = field("end ")?.parse()?;
+    let pos: u64 = field("pos ")?.parse()?;
+    if (saved_start, saved_end) != (start, end) || !(start..=end).contains(&pos) {
+        bail!("image map does not match the requested byte range");
+    }
     let mut bad = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+    let mut previous_end = start;
+    for line in lines {
+        let (off, len) = line
+            .strip_prefix("bad ")
+            .and_then(|record| record.split_once(' '))
+            .context("invalid image map region")?;
+        let off: u64 = off.parse()?;
+        let len: u64 = len.parse()?;
+        let region_end = off.checked_add(len).context("image map region overflow")?;
+        if off < previous_end || region_end > pos || len == 0 {
+            bail!("image map has an invalid unreadable region");
         }
-        let mut it = line.split_whitespace();
-        match it.next() {
-            Some("pos") => {
-                if let Some(v) = it.next().and_then(|s| s.parse().ok()) {
-                    pos = v;
-                }
-            }
-            Some("bad") => {
-                if let (Some(off), Some(len)) = (
-                    it.next().and_then(|s| s.parse().ok()),
-                    it.next().and_then(|s| s.parse().ok()),
-                ) {
-                    bad.push((off, len));
-                }
-            }
-            _ => {}
-        }
+        previous_end = region_end;
+        bad.push((off, len));
     }
-    ImageMap { pos, bad }
-}
-
-/// Write the map file: a human-readable record of total size, the high-water
-/// mark, and each unreadable region (absolute source offsets).
-fn write_map(path: &std::path::Path, total: u64, pos: u64, bad: &[BadRegion]) -> Result<()> {
-    let mut s = String::from("# unearth image map v1\n");
-    s.push_str(&format!("total {total}\n"));
-    s.push_str(&format!("pos {pos}\n"));
-    for r in bad {
-        s.push_str(&format!("bad {} {}\n", r.offset, r.len));
-    }
-    fs::write(path, s).with_context(|| format!("writing image map {}", path.display()))?;
-    Ok(())
+    Ok(ImageMap {
+        pos,
+        bad,
+        source,
+        output,
+    })
 }
 
 /// Write one good span to the image at `out_off`. In sparse mode the span is
@@ -502,8 +587,8 @@ mod tests {
         let src_path = tmp.path().join("src.bin");
         let out = tmp.path().join("out.img");
         let mut data = vec![0xABu8; 1000];
-        data.extend(std::iter::repeat(0u8).take(5 * 1024 * 1024)); // a big hole
-        data.extend(std::iter::repeat(0xCDu8).take(1000));
+        data.extend(std::iter::repeat_n(0u8, 5 * 1024 * 1024)); // a big hole
+        data.extend(std::iter::repeat_n(0xCDu8, 1000));
         std::fs::write(&src_path, &data).unwrap();
 
         let source = Source::open(&src_path).unwrap();
@@ -616,29 +701,35 @@ mod tests {
     fn map_file_round_trips() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("disk.map");
+        let out = File::create(tmp.path().join("disk.img")).unwrap();
         let bad = vec![
             BadRegion {
                 offset: 4096,
                 len: 512,
             },
             BadRegion {
-                offset: 1 << 30,
+                offset: 8192,
                 len: 1024,
             },
         ];
-        write_map(&path, 2_000_000, 1_234_567, &bad).unwrap();
+        let checkpoint = Checkpoint {
+            map: Some(&path),
+            source: None,
+            source_stamp: Some("example"),
+            start: 0,
+            end: 2_000_000,
+        };
+        checkpoint.save(&out, 1_234_567, &bad).unwrap();
 
-        let parsed = parse_map(&std::fs::read_to_string(&path).unwrap());
+        let parsed = parse_map(&std::fs::read_to_string(&path).unwrap(), 0, 2_000_000).unwrap();
         assert_eq!(parsed.pos, 1_234_567);
-        assert_eq!(parsed.bad, vec![(4096, 512), (1 << 30, 1024)]);
+        assert_eq!(parsed.bad, vec![(4096, 512), (8192, 1024)]);
     }
 
     #[test]
-    fn corrupt_map_falls_back_to_a_full_copy() {
-        // A map that doesn't parse must not crash or skip data.
-        let parsed = parse_map("garbage\npos notanumber\n# ok\n");
-        assert_eq!(parsed.pos, 0);
-        assert!(parsed.bad.is_empty());
+    fn corrupt_or_legacy_map_is_rejected() {
+        assert!(parse_map("garbage\npos notanumber\n# ok\n", 0, 42).is_err());
+        assert!(parse_map("# unearth image map v1\npos 42\n", 0, 42).is_err());
     }
 
     #[test]
@@ -669,7 +760,12 @@ mod tests {
             first.bytes_copied < data.len() as u64,
             "first run should not finish"
         );
-        let saved = parse_map(&std::fs::read_to_string(&map).unwrap());
+        let saved = parse_map(
+            &std::fs::read_to_string(&map).unwrap(),
+            0,
+            data.len() as u64,
+        )
+        .unwrap();
         assert!(saved.pos > 0 && saved.pos < data.len() as u64);
 
         // Resume: only the remainder is copied, and the image ends up complete.

@@ -208,7 +208,7 @@ impl Volume {
             Ok(r) => r,
             Err(_) => return String::new(),
         };
-        for e in root.chunks_exact(ENTRY_SIZE) {
+        for e in root.as_chunks::<ENTRY_SIZE>().0 {
             match e[0] {
                 0x00 => break, // end of directory
                 0x83 => {
@@ -234,7 +234,7 @@ impl Volume {
         // The Allocation Bitmap is described by a directory entry in the root.
         let root = self.read_directory(src, self.root_cluster, None, false)?;
         let mut bitmap_loc: Option<(u32, u64)> = None;
-        for e in root.chunks_exact(ENTRY_SIZE) {
+        for e in root.as_chunks::<ENTRY_SIZE>().0 {
             match e[0] {
                 0x00 => break, // end of directory
                 // Allocation Bitmap entry; flags bit 0 selects the bitmap (0 =
@@ -313,9 +313,7 @@ impl Volume {
                 continue;
             }
             match self.write_file(src, out_dir, &df) {
-                Ok((written, digest)) if written > 0 || df.data_length == 0 => {
-                    stats.record_recovered(df.path.clone(), df.data_length, Some(digest))
-                }
+                Ok((path, digest)) => stats.record_recovered(path, df.data_length, Some(digest)),
                 _ => stats.record_skipped(df.path.clone(), df.data_length),
             }
         }
@@ -353,16 +351,15 @@ impl Volume {
         src: &Source,
         out_dir: &Path,
         df: &DeletedFile,
-    ) -> Result<(u64, [u8; 32])> {
+    ) -> Result<(PathBuf, [u8; 32])> {
         let target = unique_path(out_dir, &df.path);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let file =
-            fs::File::create(&target).with_context(|| format!("creating {}", target.display()))?;
-        let mut out = HashingWriter::new(file);
+        let parent = target.parent().context("missing output directory")?;
+        let mut out = HashingWriter::new(tempfile::NamedTempFile::new_in(parent)?);
 
-        let written = if df.no_fat_chain {
+        if df.no_fat_chain {
             self.copy_contiguous(src, df.first_cluster, df.data_length, &mut out)?
         } else {
             match self.copy_chain(src, df, &mut out)? {
@@ -371,15 +368,12 @@ impl Volume {
                 // a contiguous read, which is the best remaining guess. A fresh
                 // file and hasher discard the partial chain's bytes.
                 _ => {
-                    out = HashingWriter::new(fs::File::create(&target)?);
+                    out = HashingWriter::new(tempfile::NamedTempFile::new_in(parent)?);
                     self.copy_contiguous(src, df.first_cluster, df.data_length, &mut out)?
                 }
             }
         };
-        out.flush().ok();
-        let (out, digest) = out.into_parts();
-        crate::times::apply(&out, df.mtime, df.atime);
-        Ok((written, digest))
+        crate::recover::publish_file(out, df.data_length, out_dir, &target, (df.mtime, df.atime))
     }
 
     fn copy_contiguous(
@@ -612,7 +606,7 @@ fn parse_entry_sets(bytes: &[u8]) -> Vec<Item> {
             if ne[0] & !INUSE_BIT != TYPE_NAME {
                 break;
             }
-            for pair in ne[2..ENTRY_SIZE].chunks_exact(2) {
+            for pair in ne[2..ENTRY_SIZE].as_chunks::<2>().0 {
                 name_units.push(u16::from_le_bytes([pair[0], pair[1]]));
             }
         }
