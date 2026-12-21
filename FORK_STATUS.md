@@ -52,6 +52,31 @@ Verified on [`83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6
 - Qualification covered disposable and benchmark images. Physical USB qualification and Xel USB Importer integration remain outside this result.
 
 
+## Metadata-only overwrite handling
+
+The standalone safety candidate was tested against the original benchmark
+inputs. In the NIST DFR-01 image, directory slack names `Botein.txt` at inode
+13. The live inode and its sole descriptor-referenced journal copy have the
+same generation (`406633874`), zero size, and zero extent entries. The old
+journal descriptor names inode-table block 293 and its payload at journal
+block 5. There is no surviving metadata map or length for that file in those
+records. The reference-backed command in the README still exports the exact
+712-byte sample when supplied the independent reference.
+
+The synthetic overwrite control changes only the two former data blocks. Its
+inode, directory, journal, and free-block bitmaps match the unmodified copy.
+The bitmap establishes current allocation. It cannot show whether a free
+block was overwritten after deletion. Both images still produce unverified
+metadata rows, with an empty digest and no named export by default. The opt-in
+`--export-unverified-ext4` saves the current bytes for inspection, including
+changed bytes from the overwrite control, with an unverified status. Fully
+unwritten extents still export logical zeros.
+
+The original strict benchmark still exits 2. Its overwrite gate now passes
+under the safe default. Its positive gate requires byte exports from the
+metadata-only cases and remains unmet. The independent reference-backed
+NIST test and explicit journal exports are checked separately.
+
 ## Earlier correlation and byte broker qualification
 
 The original NIST DFR-01 ext4 image has retained directory slack for Botein.txt,

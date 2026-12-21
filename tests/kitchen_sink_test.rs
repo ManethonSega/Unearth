@@ -398,7 +398,10 @@ fn undeletes_two_filesystems_on_one_gpt_disk() {
             .recover_deleted(
                 &source,
                 &out.join(format!("v{i}")),
-                &RecoverOptions::default(),
+                &RecoverOptions {
+                    export_unverified_ext4: true,
+                    ..Default::default()
+                },
             )
             .unwrap();
         recovered += stats.recovered;

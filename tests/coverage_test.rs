@@ -18,7 +18,14 @@ fn recover_one(disk: &[u8], expected_name: &str, expected: &[u8], expected_fs: &
     assert_eq!(volumes[0].fs_label(), expected_fs);
 
     let stats = volumes[0]
-        .recover_deleted(&source, &out, &RecoverOptions::default())
+        .recover_deleted(
+            &source,
+            &out,
+            &RecoverOptions {
+                export_unverified_ext4: true,
+                ..Default::default()
+            },
+        )
         .unwrap();
     if expected_fs == "ext2/3/4" {
         assert_eq!((stats.recovered, stats.unverified), (0, 1));

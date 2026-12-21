@@ -80,13 +80,9 @@ fn dry_run_reports_without_writing() {
     let source = Source::open(&img_path).unwrap();
     let vol = ext4::Volume::parse(&source, 0).unwrap();
     let opts = RecoverOptions {
-        min_size: 0,
-        max_size: None,
-        modified_after: None,
-        modified_before: None,
-        names: Vec::new(),
-        exclude_names: Vec::new(),
         dry_run: true,
+        export_unverified_ext4: true,
+        ..Default::default()
     };
     let stats = vol.recover_deleted(&source, &out_dir, &opts).unwrap();
 

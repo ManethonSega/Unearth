@@ -334,7 +334,11 @@ def main(binary):
             (reused_inode, "live inode generation changed", "absent", None),
         ):
             path.chmod(0o444)
-            assert_result(run_candidate(path, binary, case, truth), comparison, status)
+            assert_result(run_candidate(path, binary, case, truth,
+                                        extra_args=("--export-unverified-ext4",)), comparison, status)
+        for path, case in ((kernel_image, "intact free extent withheld by default"),
+                           (changed, "overwritten free extent withheld by default")):
+            assert_result(run_candidate(path, binary, case, truth), "absent", "unverified")
     print("JOURNAL_QUALIFICATION passed", flush=True)
 
 

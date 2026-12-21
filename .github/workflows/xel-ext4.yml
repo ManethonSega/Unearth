@@ -1,7 +1,7 @@
 name: Xel ext4 qualification
 on:
   push:
-    branches: [main, xel/missing-map-broker, xel/ext4-correlation-qualification]
+    branches: [main, xel/ext4-metadata-only-safety]
     paths:
       - .github/workflows/xel-ext4.yml
       - Cargo.lock
@@ -41,8 +41,8 @@ jobs:
           curl --fail --silent --show-error --location --max-time 60 --max-filesize 2277386 \
             --output "$RUNNER_TEMP/dfr-01-ext.dd.bz2" https://cfreds-archive.nist.gov/dfr-images/dfr-01-ext.dd.bz2
           docker pull ubuntu:24.04
-          # Exit 2 is the unchanged benchmark's negative qualification, with
-          # the public NIST case and the strict no-output rule for overwrite.
+          # The original score still exits 2 because its metadata-only positive
+          # gate requires exports. The checker separately requires no overwrite export.
           result=0
           python3 tests/xel/qualify_unearth_candidate.py target/release/unearth "$RUNNER_TEMP/dfr-01-ext.dd.bz2" \
             | tee evidence/original.jsonl || result=$?

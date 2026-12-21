@@ -56,6 +56,7 @@ fn volume_index_selects_one_volume() {
         .args([
             "undelete",
             img.to_str().unwrap(),
+            "--export-unverified-ext4",
             "--volume",
             "1",
             "-o",

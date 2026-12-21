@@ -1,6 +1,6 @@
 # Xel ext4 recovery benchmark
 
-The standalone repairs started from Unearth 0.4.1 (`unearth-v0.4.1`, `8b307669b1292b6abdbbfadc22e7eed81b67e686`). Run the benchmark against the binary built from the current revision. The test script is a byte-for-byte copy of the [Run 20 benchmark](https://github.com/ManethonSega/Xel-USB-Importer/blob/cbdc529f2e01ecbfdadee3821379f600d929bcac/tests/qualify_unearth_candidate.py) and works without an importer checkout.
+The standalone repairs started from Unearth 0.4.1 (`unearth-v0.4.1`, `8b307669b1292b6abdbbfadc22e7eed81b67e686`). Run the benchmark against the binary built from the current revision. The original scoring rules come from the [Run 20 benchmark](https://github.com/ManethonSega/Xel-USB-Importer/blob/cbdc529f2e01ecbfdadee3821379f600d929bcac/tests/qualify_unearth_candidate.py) and works without an importer checkout.
 
 ## Run on a disposable Linux host
 
@@ -28,9 +28,17 @@ python3 tests/xel/check_benchmark_report.py "$fixture_dir/original.jsonl"
 
 In the fork's unmodified [0.4.1 baseline](https://github.com/ManethonSega/Unearth/actions/runs/50822936333), both benchmark gates failed. The modern fixture returned an exact `gone.txt` and missed `b.txt`. The overwritten fixture returned different bytes for `gone.txt` and reported them as recovered. The public NIST image yielded no `Botein.txt` output.
 
-The historical score still returns 2 when the NIST sample lacks a usable map or the overwritten candidate is exported. The reporting check independently checks the exact candidate bytes, report status, output hashes, unexpected paths and before/after hashes of every input.
+The unchanged strict score returns 2 when its metadata-only positive gate is
+unmet. The default CLI reports unverified ext4 data candidates without exporting
+files, so the overwrite gate passes. The reporting check verifies empty export
+manifests, the candidate status, and before/after hashes of all inputs. The
+separate reference-backed test verifies the public NIST bytes.
 
-An exported ext4 candidate has `status: "unverified"` and `recovered: false`. Its digest identifies the exported bytes. Original integrity requires an independent reference. The ext4 backend skips candidates whose mapped blocks are allocated, outside the volume, or lack usable allocation information.
+Use `--export-unverified-ext4` to inspect the current bytes of metadata
+candidates. Their report still has `status: "unverified"` and `recovered: false`,
+and the digest identifies the bytes written. The ext4 backend skips candidates
+whose mapped blocks are allocated, outside the volume, or lack usable
+allocation information.
 
 ## Kernel journal fixture
 
@@ -40,7 +48,7 @@ On a disposable Linux runner with passwordless sudo and loop mounting available,
 python3 tests/xel/qualify_journal_recovery.py target/release/unearth
 ```
 
-The fixture creates a regular ext4 image, mounts only that image to create and delete a file, and unmounts it before scanning. The verifier checks that the live extent root is empty and that the live directory block no longer contains the name. It independently checks the descriptor, payload and commit CRC32C for the pre-deletion filename and inode history. Unearth must return the original filename and exact bytes from this unmodified kernel image.
+The fixture creates a regular ext4 image, mounts only that image to create and delete a file, and unmounts it before scanning. The verifier checks that the live extent root is empty and that the live directory block no longer contains the name. It independently checks the descriptor, payload and commit CRC32C for the pre-deletion filename and inode history. With unverified export explicitly enabled, Unearth must return the original filename and exact bytes from this unmodified kernel image. Separate default-mode controls require both the intact and overwritten metadata candidates to be listed without an export.
 
 The retained-name control keeps the kernel-generated inode, journal and block allocation state. It replaces only the live root directory block with the corresponding directory block from an offline deletion of the pre-deletion image. A conflicting-slack control checks that the committed filename takes precedence. Other controls use copies of the unmodified image to exercise overwritten and allocated blocks, a missing journal, a removed commit, a corrupted directory payload and an inode-generation mismatch. Unearth scans each copy read-only with no network.
 

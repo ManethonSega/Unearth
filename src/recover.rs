@@ -74,6 +74,9 @@ pub struct RecoverOptions {
     pub exclude_names: Vec<String>,
     /// Report what would be recovered without writing any files.
     pub dry_run: bool,
+    /// Allow extraction of ext4 metadata candidates whose data blocks cannot
+    /// be verified against the original contents.
+    pub export_unverified_ext4: bool,
 }
 
 impl RecoverOptions {

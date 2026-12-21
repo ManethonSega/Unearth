@@ -421,6 +421,10 @@ fn tool_definitions() -> Json {
                     bool_prop("Report what would be recovered without writing."),
                 ),
                 (
+                    "export_unverified_ext4",
+                    bool_prop("Export unverified ext4 metadata candidates (default false)."),
+                ),
+                (
                     "include_files",
                     bool_prop("Include the per-file list with SHA-256 (default true)."),
                 ),
@@ -584,13 +588,8 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                 .map(|(i, v)| {
                     let del = if deleted {
                         let opts = recover::RecoverOptions {
-                            min_size: 0,
-                            max_size: None,
-                            modified_after: None,
-                            modified_before: None,
-                            names: Vec::new(),
-                            exclude_names: Vec::new(),
                             dry_run: true,
+                            ..Default::default()
                         };
                         match v.recover_deleted(&source, Path::new("."), &opts) {
                             Ok(stbuf) => n(stbuf.recovered + stbuf.unverified),
@@ -900,6 +899,7 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                 names: str_array("names"),
                 exclude_names: str_array("exclude_names"),
                 dry_run: arg_bool("dry_run").unwrap_or(false),
+                export_unverified_ext4: arg_bool("export_unverified_ext4").unwrap_or(false),
             };
             let volumes = match arg_u64("offset") {
                 Some(off) => vec![recover::parse_at(&source, off).map_err(|e| e.to_string())?],

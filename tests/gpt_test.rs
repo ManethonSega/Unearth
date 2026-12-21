@@ -116,7 +116,14 @@ fn detects_and_recovers_from_gpt() {
     assert_eq!(volumes[0].offset(), part_offset as u64);
 
     let stats = volumes[0]
-        .recover_deleted(&source, &out_dir, &recover::RecoverOptions::default())
+        .recover_deleted(
+            &source,
+            &out_dir,
+            &recover::RecoverOptions {
+                export_unverified_ext4: true,
+                ..Default::default()
+            },
+        )
         .unwrap();
     assert_eq!(stats.recovered, 0);
     assert_eq!(stats.unverified, 1);
