@@ -70,8 +70,10 @@ checksummed, committed JBD2 v3 directory record can restore a filename erased
 from the live directory when the journal also preserves matching inode evidence.
 The journal name takes precedence over stale directory bytes, and ambiguous
 paths are skipped. Ext4 candidates with currently allocated data blocks are
-skipped. A free block can still contain overwritten data, so ext4 exports are
-reported as `unverified`.
+skipped. A block can be overwritten and become free again. Unearth lists
+metadata candidates whose contents depend on free data blocks, without writing
+their bytes by default. A file fully described by unwritten extents can still
+be exported as logical zeros.
 
 When the ext4 block map is missing, try
 [reference-backed ext4 recovery](#reference-backed-ext4-recovery) for eligible
@@ -96,6 +98,17 @@ tree was itself rewritten after deletion) is it reported skipped; fall back to
 Mac media and hybrid CDs, where the partition begins with an HFS `BD` master
 directory block pointing at the real HFS+ volume) is followed transparently to
 the embedded volume.
+
+### Review unverified ext4 metadata candidates
+
+Run `unearth undelete IMAGE --report metadata.json` to record the candidates.
+An `unverified` row with an empty SHA-256 field is a report-only candidate.
+To save the current bytes for inspection, rerun with
+`--export-unverified-ext4 --output ./inspection`. This opt-in also applies to
+the named pass of `unearth recover`. The MCP `undelete` tool uses the
+`export_unverified_ext4` argument. These exports still have `recovered: false`,
+and their SHA-256 identifies the bytes written. The original content remains
+unknown unless you have an independent reference.
 
 ### Reference-backed ext4 recovery
 

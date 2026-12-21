@@ -121,7 +121,10 @@ fn restores_modification_time() {
         .recover_deleted(
             &source,
             &out_dir,
-            &unearth::recover::RecoverOptions::default(),
+            &unearth::recover::RecoverOptions {
+                export_unverified_ext4: true,
+                ..Default::default()
+            },
         )
         .unwrap();
     assert_eq!(stats.recovered, 0);

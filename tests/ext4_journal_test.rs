@@ -174,13 +174,8 @@ fn recovers_via_journal_when_live_inode_zeroed() {
             &source,
             &tmp.path().join("none"),
             &RecoverOptions {
-                min_size: 0,
-                max_size: None,
-                modified_after: None,
-                modified_before: None,
-                names: Vec::new(),
-                exclude_names: Vec::new(),
                 dry_run: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -188,7 +183,14 @@ fn recovers_via_journal_when_live_inode_zeroed() {
     assert_eq!(preview.unverified, 1);
 
     let stats = vol
-        .recover_deleted(&source, &out_dir, &RecoverOptions::default())
+        .recover_deleted(
+            &source,
+            &out_dir,
+            &RecoverOptions {
+                export_unverified_ext4: true,
+                ..Default::default()
+            },
+        )
         .unwrap();
     assert_eq!(stats.recovered, 0);
     assert_eq!(stats.unverified, 1, "candidate comes from the journal");

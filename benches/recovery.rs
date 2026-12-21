@@ -208,13 +208,8 @@ fn bench_undelete(c: &mut Criterion) {
             || tempfile::tempdir().unwrap(),
             |out| {
                 let opts = RecoverOptions {
-                    min_size: 0,
-                    max_size: None,
-                    modified_after: None,
-                    modified_before: None,
-                    names: Vec::new(),
-                    exclude_names: Vec::new(),
-                    dry_run: false,
+                    export_unverified_ext4: true,
+                    ..Default::default()
                 };
                 let volumes = recover::detect(&source).unwrap();
                 for v in &volumes {

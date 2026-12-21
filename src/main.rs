@@ -106,13 +106,8 @@ fn deleted_count(vol: &recover::Volume, source: &Source, requested: bool) -> Opt
         return None;
     }
     let opts = recover::RecoverOptions {
-        min_size: 0,
-        max_size: None,
-        modified_after: None,
-        modified_before: None,
-        names: Vec::new(),
-        exclude_names: Vec::new(),
         dry_run: true,
+        ..Default::default()
     };
     Some(
         match vol.recover_deleted(source, std::path::Path::new("."), &opts) {
@@ -1040,6 +1035,7 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
         names: args.names.clone(),
         exclude_names: args.exclude_names.clone(),
         dry_run: args.dry_run,
+        export_unverified_ext4: args.export_unverified_ext4,
     };
     if args.dry_run {
         eprintln!("Dry run: no files will be written.");
@@ -1052,6 +1048,7 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
     let mut total_bytes = 0u64;
     let mut total_skipped = 0u64;
     let mut total_unverified = 0u64;
+    let mut withheld_ext4 = 0usize;
     let mut report_rows = Vec::new();
 
     for (i, vol) in volumes.iter().enumerate() {
@@ -1077,6 +1074,13 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
         total_bytes += stats.bytes_recovered;
         total_skipped += stats.skipped;
         total_unverified += stats.unverified;
+        if !args.dry_run {
+            withheld_ext4 += stats
+                .files
+                .iter()
+                .filter(|f| f.unverified && f.sha256.is_none())
+                .count();
+        }
 
         let label = vol.fs_label();
         let offset = vol.offset();
@@ -1115,6 +1119,10 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
         total_unverified,
         total_skipped
     );
+
+    if withheld_ext4 > 0 {
+        eprintln!("{withheld_ext4} unverified ext4 metadata candidate(s) were reported without export. Use --export-unverified-ext4 to inspect their current bytes.");
+    }
 
     if let Some(summary_path) = &args.summary {
         let fields = [
@@ -1175,6 +1183,7 @@ fn recover_all(args: RecoverArgs) -> Result<()> {
         names: args.names.clone(),
         exclude_names: args.exclude_names.clone(),
         dry_run: args.dry_run,
+        export_unverified_ext4: args.export_unverified_ext4,
     };
     let multi = volumes.len() > 1;
     let mut named_recovered = 0u64;

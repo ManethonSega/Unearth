@@ -392,9 +392,27 @@ fn recover_runs_undelete_then_dedup_carve() {
     std::fs::write(&img_path, &img).unwrap();
     let report = tmp.path().join("manifest.csv");
 
+    let default_output = tmp.path().join("default");
+    let default_run = run(&[
+        "recover",
+        img_path.to_str().unwrap(),
+        "-o",
+        default_output.to_str().unwrap(),
+        "-q",
+    ]);
+    assert!(default_run.status.success());
+    assert!(!default_output.join("named/photo.jpg").exists());
+    assert_eq!(
+        std::fs::read_dir(default_output.join("carved"))
+            .unwrap()
+            .count(),
+        2
+    );
+
     let out = run(&[
         "recover",
         img_path.to_str().unwrap(),
+        "--export-unverified-ext4",
         "-o",
         out_dir.to_str().unwrap(),
         "--report",
@@ -699,6 +717,7 @@ fn report_manifest_carries_matching_sha256() {
     let out = run(&[
         "undelete",
         img.to_str().unwrap(),
+        "--export-unverified-ext4",
         "-o",
         out_dir.to_str().unwrap(),
         "--report",
@@ -956,6 +975,7 @@ fn undelete_offset_override_recovers() {
     let out = run(&[
         "undelete",
         img.to_str().unwrap(),
+        "--export-unverified-ext4",
         "-o",
         out_dir.to_str().unwrap(),
         "--offset",

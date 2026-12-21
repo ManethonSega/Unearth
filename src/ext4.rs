@@ -29,8 +29,9 @@
 //! If neither the live inode nor any journaled copy has an intact block map (the
 //! journal wrapped around, or the inode was reused), the contents cannot be
 //! found from metadata alone — fall back to `scan` (carving).
-//! An ext4 extent map can still refer to overwritten free blocks. The digest of
-//! the extracted bytes identifies the candidate and cannot verify the original.
+//! Ext4 extent maps can refer to overwritten free blocks. By default Unearth
+//! reports those candidates without writing their contents. An explicit opt-in
+//! can export the current bytes for inspection with an unverified status.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -583,7 +584,10 @@ impl Volume {
                 stats.record_skipped(rel, size);
                 continue;
             }
-            if opts.dry_run {
+            // Allocation describes current ownership, not whether a now-free
+            // block was reused. A fully unwritten extent needs no data read.
+            let report_only = is_ext4 && !blocks.entirely_unwritten && !opts.export_unverified_ext4;
+            if opts.dry_run || report_only {
                 if is_ext4 {
                     stats.record_unverified(rel, size, None);
                 } else {

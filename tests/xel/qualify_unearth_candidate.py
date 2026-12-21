@@ -30,13 +30,13 @@ def digest(data):
 def cmd(args):
     return subprocess.run(args, check=True, text=True, capture_output=True, timeout=60).stdout
 
-def run_candidate(image, binary, case, expected):
+def run_candidate(image, binary, case, expected, *, extra_args=()):
     if not image.is_file() or image.is_symlink():
         raise ValueError('Expected generated regular image')
     before = sha(image)
     name = 'xel-unearth-' + os.urandom(8).hex()
     stage = '''set -eu
-/unearth undelete /input.dd --offset 0 --output /work/out --max-size 16777216 --report /work/report.json >&2
+/unearth undelete /input.dd --offset 0 --output /work/out --max-size 16777216 --report /work/report.json "$@" >&2
 printf 'CANDIDATE_MANIFEST\\n'
 find /work/out -type f -print0 | sort -z | xargs -0 -r sha256sum
 printf 'CANDIDATE_REPORT\\n'
@@ -48,7 +48,7 @@ cat /work/report.json
             '--tmpfs', '/work:rw,nosuid,nodev,noexec,size=64m,nr_inodes=512,mode=1777',
             '--mount', f'type=bind,source={image},target=/input.dd,readonly',
             '--mount', f'type=bind,source={binary},target=/unearth,readonly',
-            'ubuntu:24.04', '/bin/bash', '-c', stage]
+            'ubuntu:24.04', '/bin/bash', '-c', stage, 'qualification', *extra_args]
     started=time.monotonic()
     result={'case':case,'image_sha256':before,'image_bytes':image.stat().st_size,'expected':expected}
     try:

@@ -266,6 +266,10 @@ pub struct RecoverArgs {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Export unverified ext4 metadata candidates in the named pass.
+    #[arg(long)]
+    pub export_unverified_ext4: bool,
+
     /// Carve only the volume's unallocated (free) space, skipping data that is
     /// still allocated to live files. Recovers deleted content with much less
     /// noise. Falls back to carving the whole source if the filesystem's
@@ -327,6 +331,10 @@ pub struct UndeleteArgs {
     /// Search for small missing-map ext4 text candidates backed by references.
     #[arg(long)]
     pub correlate_missing_text: bool,
+
+    /// Export ext4 metadata candidates whose bytes may have been overwritten.
+    #[arg(long)]
+    pub export_unverified_ext4: bool,
 
     /// Independent original path, byte length and SHA-256. Repeat for up to 16 files.
     #[arg(

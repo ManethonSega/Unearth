@@ -55,6 +55,7 @@ fn undelete_scan_recovers_from_a_lost_partition() {
             path.to_str().unwrap(),
             "-o",
             out.to_str().unwrap(),
+            "--export-unverified-ext4",
             "--scan",
         ])
         .output()

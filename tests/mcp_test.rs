@@ -236,6 +236,11 @@ fn list_volumes_and_undelete_tools() {
         img.display(),
         out.display()
     );
+    let explicit = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"undelete","arguments":{{"source":"{}","output_dir":"{}","export_unverified_ext4":true}}}}}}"#,
+        img.display(),
+        out.display()
+    );
     let resps = session(&[&lv, &und]);
 
     let volumes = tool_result(&resps[0]);
@@ -262,7 +267,13 @@ fn list_volumes_and_undelete_tools() {
         0
     );
 
-    let undelete = tool_result(&resps[1]);
+    let report_only = tool_result(&resps[1]);
+    let files = report_only.get("files").unwrap().as_array().unwrap();
+    assert_eq!(files[0].get("status").unwrap().as_str(), Some("unverified"));
+    assert_eq!(files[0].get("sha256"), Some(&Json::Null));
+    assert!(!out.exists());
+
+    let undelete = call(&explicit);
     assert_eq!(undelete.get("recovered").unwrap().as_u64(), Some(0));
     assert_eq!(undelete.get("unverified").unwrap().as_u64(), Some(1));
     assert_eq!(std::fs::read(out.join("notes.txt")).unwrap(), b"hello mcp");

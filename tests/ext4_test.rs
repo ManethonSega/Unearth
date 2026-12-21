@@ -217,7 +217,10 @@ fn recovers_deleted_ext4_files() {
         .recover_deleted(
             &source,
             &out_dir,
-            &unearth::recover::RecoverOptions::default(),
+            &unearth::recover::RecoverOptions {
+                export_unverified_ext4: true,
+                ..Default::default()
+            },
         )
         .unwrap();
     assert_eq!(stats.recovered, 0);
@@ -272,6 +275,20 @@ fn unwritten_extents_export_logical_zeros() {
             .recover_deleted(&source, &out, &recover::RecoverOptions::default())
             .unwrap();
         assert_eq!((stats.recovered, stats.unverified), (0, 1));
+        if initialized {
+            assert!(stats.files[0].sha256.is_none());
+            assert!(!out.exists());
+            volume
+                .recover_deleted(
+                    &source,
+                    &out,
+                    &recover::RecoverOptions {
+                        export_unverified_ext4: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
         let data = std::fs::read(out.join("sparse.bin")).unwrap();
         assert_eq!(&data[BS..], &[0; BS]);
         assert_eq!(&data[..BS], &[if initialized { b'A' } else { 0 }; BS]);
