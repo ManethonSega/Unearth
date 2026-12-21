@@ -43,29 +43,21 @@ from Xel USB Importer.
 - Qualification covered disposable and benchmark images. Physical USB qualification and Xel USB Importer integration remain outside this result.
 
 
-## Candidate: missing-map text correlation and large saved-image byte broker
+## Earlier correlation and byte broker qualification
 
 The original NIST DFR-01 ext4 image has retained directory slack for Botein.txt,
 but the inode and only descriptor-referenced journal copy have zero size and no
 historical extent map. Filename and length cannot be established from metadata.
-The option `undelete --correlate-missing-text` is separate from ordinary
-metadata undelete: on a clean non-bigalloc ext4 volume <=512 MiB, with up to 16
-missing-map names, inspect free single blocks. Require a unique repeated exact
-basename in printable padded text; do not select ambiguous blocks, allocated
-blocks or multiple matching names. Export at most the inferred nonzero prefix,
-through the existing no-clobber publisher. `status=unverified`,
-`recovered=false`, `method=content-correlated` distinguish the candidate.
-Name, original length, deletion and original integrity are not established.
-Inputs, names, expected hashes and offsets for NIST are only in independent tests,
-not product code. Ordinary metadata recovery and the original benchmark gate
-do not change. Only the explicit option enables correlation.
+The earlier experimental implementation used repeated basename mentions and
+inferred a length from padding. The reference-backed method below supersedes
+that heuristic. The original metadata-only benchmark remains a separate check.
 
 The internal Linux-only `undelete broker --offset 0 --broker-size SIZE` uses a
 dedicated supervised socket on stdin, duplicated through safe Rust APIs, with
 relative bounded <=1 MiB requests. No path or original disk FD is received by
 the parser, no new dependency, no unsafe Rust. Caller must enforce authorization,
-verified read-channel range, resource limits and isolation; the option does not
-itself confer authority. This is a candidate branch, not main or a release.
+verified read-channel range, resource limits and isolation. The broker remains
+an explicit Linux-only input mode.
 
 Sequential legacy journal access in the actual catalog path hit the unchanged
 90-second worker deadline with uncached 1 KiB requests. The broker now caches
@@ -89,13 +81,14 @@ actual NIST correlated candidate Botein.txt exact 712 B with SHA-256
 ff736588517912e854040ac0616ffe966f6cb915fc1fce5247579ac3e6f7d2db and missing-map
 duplicate/allocated/erased refusal. Source hashes unchanged. Original strict
 metadata-only recovery and overwritten-block gate remain negative; no
-unconditional recovery or physical-media claim. The Xel integration pins the
-exact implementation commit; this status-only descendant does not alter it.
+unconditional recovery or physical-media claim. The Xel integration tests from
+that stage pinned `42531215e68450bb10534649e7713d43fcafa2f8`.
 
-## Candidate follow-up on content correlation
+## Reference-backed content correlation
 
-The standalone `xel/ext4-correlation-qualification` branch requires a known
-original relative path, byte length, and SHA-256 for missing-map text exports.
+The fork requires a known original relative path, byte length, and SHA-256
+for missing-map text exports. Supply these with `--correlation-reference`
+when opting in with `--correlate-missing-text`.
 Repeated filename mentions remain a search filter. When the path lacks an
 independent reference, the tool reports a skip and does not scan for that file.
 Duplicate exact free-block matches and allocated blocks are also skipped.
