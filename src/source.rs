@@ -14,9 +14,64 @@ use anyhow::{bail, Context, Result};
 pub struct Source {
     file: File,
     #[cfg(target_os = "linux")]
-    broker: Option<std::sync::Mutex<()>>,
+    broker: Option<std::sync::Mutex<BrokerPage>>,
     /// Total readable size in bytes.
     pub size: u64,
+}
+
+// A single private page of supervisor-verified bytes, relative to the selected
+// slice. The supervisor independently checks the grant even on cache hits and
+// refuses results on revocation or source identity changes.
+#[cfg(target_os = "linux")]
+const BROKER_PAGE: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct BrokerPage {
+    start: u64,
+    bytes: Vec<u8>,
+}
+#[cfg(target_os = "linux")]
+impl BrokerPage {
+    fn read(
+        &mut self,
+        size: u64,
+        offset: u64,
+        buf: &mut [u8],
+        mut fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<usize> {
+        let n = usize::try_from(size.saturating_sub(offset))
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let mut done = 0;
+        while done < n {
+            let at = offset + done as u64;
+            let left = n - done;
+            if left >= BROKER_PAGE {
+                let take = left.min(1024 * 1024);
+                if let Err(e) = fetch(at, &mut buf[done..done + take]) {
+                    self.bytes.clear();
+                    return Err(e);
+                }
+                done += take;
+            } else {
+                let base = at / BROKER_PAGE as u64 * BROKER_PAGE as u64;
+                if self.bytes.is_empty() || self.start != base {
+                    let mut page = vec![0; (size - base).min(BROKER_PAGE as u64) as usize];
+                    if let Err(e) = fetch(base, &mut page) {
+                        self.bytes.clear();
+                        return Err(e);
+                    }
+                    self.start = base;
+                    self.bytes = page;
+                }
+                let within = (at - base) as usize;
+                let take = left.min(self.bytes.len() - within);
+                buf[done..done + take].copy_from_slice(&self.bytes[within..within + take]);
+                done += take;
+            }
+        }
+        Ok(n)
+    }
 }
 
 impl Source {
@@ -89,7 +144,7 @@ impl Source {
         Ok(Source {
             file,
             size,
-            broker: Some(std::sync::Mutex::new(())),
+            broker: Some(std::sync::Mutex::new(BrokerPage::default())),
         })
     }
 
@@ -102,15 +157,11 @@ impl Source {
         #[cfg(target_os = "linux")]
         if let Some(lock) = &self.broker {
             use std::io::Read;
-            let _guard = lock
+            let mut page = lock
                 .lock()
                 .map_err(|_| anyhow::anyhow!("broker lock poisoned"))?;
-            let n = usize::try_from(self.size.saturating_sub(offset))
-                .unwrap_or(usize::MAX)
-                .min(buf.len());
             let mut socket = &self.file;
-            for (i, chunk) in buf[..n].chunks_mut(1024 * 1024).enumerate() {
-                let at = offset + i as u64 * 1024 * 1024;
+            return page.read(self.size, offset, buf, |at, chunk| {
                 socket
                     .write_all(&at.to_ne_bytes())
                     .context("broker offset")?;
@@ -119,9 +170,8 @@ impl Source {
                     .context("broker length")?;
                 socket
                     .read_exact(chunk)
-                    .context("broker response truncated")?;
-            }
-            return Ok(n);
+                    .context("broker response truncated")
+            });
         }
         #[cfg(unix)]
         {
@@ -264,4 +314,53 @@ pub(crate) fn replace_checkpoint(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod broker_tests {
+    use super::*;
+    #[test]
+    fn broker_page_bounds_cache_and_failed_refill() {
+        let size = (BROKER_PAGE * 2 + 512) as u64;
+        let mut page = BrokerPage::default();
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let mut calls = Vec::new();
+        let mut fetch = |offset: u64, buf: &mut [u8]| {
+            assert!(offset + buf.len() as u64 <= size && buf.len() <= 1024 * 1024);
+            calls.push((offset, buf.len()));
+            buf.copy_from_slice(&data[offset as usize..offset as usize + buf.len()]);
+            Ok(())
+        };
+        let mut out = [0; 32];
+        assert_eq!(page.read(size, 3, &mut out, &mut fetch).unwrap(), 32);
+        assert_eq!(out, &data[3..35]);
+        assert_eq!(page.read(size, 7, &mut out, &mut fetch).unwrap(), 32);
+        assert_eq!(out, &data[7..39]);
+        assert_eq!(
+            page.read(size, (BROKER_PAGE - 16) as u64, &mut out, &mut fetch)
+                .unwrap(),
+            32
+        );
+        assert_eq!(out, &data[BROKER_PAGE - 16..BROKER_PAGE + 16]);
+        assert_eq!(page.read(size, size - 3, &mut out, &mut fetch).unwrap(), 3);
+        assert_eq!(&out[..3], &data[size as usize - 3..]);
+        assert_eq!(page.read(size, size, &mut out, &mut fetch).unwrap(), 0);
+        let mut direct = vec![0; BROKER_PAGE];
+        assert_eq!(
+            page.read(size, 512, &mut direct, &mut fetch).unwrap(),
+            BROKER_PAGE
+        );
+        assert_eq!(direct, &data[512..512 + BROKER_PAGE]);
+        assert_eq!(
+            calls,
+            vec![
+                (0, BROKER_PAGE),
+                (BROKER_PAGE as u64, BROKER_PAGE),
+                (2 * BROKER_PAGE as u64, 512),
+                (512, BROKER_PAGE)
+            ]
+        );
+        let failed = page.read(size, 0, &mut out, |_, _| bail!("short response"));
+        assert!(failed.is_err() && page.bytes.is_empty());
+    }
 }

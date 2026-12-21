@@ -66,3 +66,14 @@ relative bounded <=1 MiB requests. No path or original disk FD is received by
 the parser, no new dependency, no unsafe Rust. Caller must enforce authorization,
 verified read-channel range, resource limits and isolation; the option does not
 itself confer authority. This is a candidate branch, not main or a release.
+
+Sequential legacy journal access in the actual catalog path hit the unchanged
+90-second worker deadline with uncached 1 KiB requests. The broker now caches
+one 64 KiB relative page of supervisor-verified bytes, clamps final pages,
+handles cross-page reads, bypasses the cache for >=64 KiB requests, and
+invalidates on refill/direct transport failure. Actual transferred bytes
+remain charged by the supervisor. The parser receives no extra authority;
+the supervisor independently checks grant/identity and must confirm worker
+exit and final checks before accepting output. A 50 ms poll is not a guaranteed
+revocation deadline. Unit test covers aligned/unaligned, repeated, cross-page,
+short-tail, direct bypass and failed-refill behavior.
