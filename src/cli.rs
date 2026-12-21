@@ -324,6 +324,23 @@ pub struct UndeleteArgs {
     #[arg(value_name = "SOURCE")]
     pub source: PathBuf,
 
+    /// Search for small missing-map ext4 text candidates backed by references.
+    #[arg(long)]
+    pub correlate_missing_text: bool,
+
+    /// Independent original path, byte length and SHA-256. Repeat for up to 16 files.
+    #[arg(
+        long,
+        requires = "correlate_missing_text",
+        value_name = "PATH:SIZE:SHA256"
+    )]
+    pub correlation_reference: Vec<unearth::ext4::CorrelationReference>,
+
+    /// Internal broker: inherited socket on stdin, size of its selected slice.
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true, conflicts_with_all = ["scan", "volume"])]
+    pub broker_size: Option<u64>,
+
     /// Directory to write recovered files into (created if needed).
     #[arg(short, long, value_name = "DIR", default_value = "recovered")]
     pub output: PathBuf,

@@ -43,7 +43,10 @@ use crate::hash::HashingWriter;
 use crate::recover::{RecoverOptions, RecoverStats};
 use crate::source::Source;
 
+mod correlation;
 mod journal_names;
+
+pub use correlation::CorrelationReference;
 
 const SUPERBLOCK_OFFSET: u64 = 1024;
 const EXT_MAGIC: u16 = 0xEF53;
@@ -443,6 +446,14 @@ impl Volume {
     /// block is free). Carving these recovers deleted data without re-finding
     /// blocks still allocated to live files.
     pub fn free_extents(&self, src: &Source) -> Result<Vec<(u64, u64)>> {
+        self.free_extents_inner(src, false)
+    }
+
+    fn free_extents_inner(
+        &self,
+        src: &Source,
+        require_initialized: bool,
+    ) -> Result<Vec<(u64, u64)>> {
         if self.blocks_per_group == 0 {
             return Ok(Vec::new());
         }
@@ -458,7 +469,14 @@ impl Volume {
                     Some(&b) => b,
                     None => break,
                 };
-                bitmap = self.read_block(src, bmp_block)?;
+                if require_initialized
+                    && (bmp_block == 0
+                        || self.initialized_block_bitmaps.get(group as usize) != Some(&true))
+                {
+                    block = block.saturating_add(u64::from(self.blocks_per_group));
+                    continue;
+                }
+                self.read_block_into(src, bmp_block, &mut bitmap)?;
                 cur_group = group;
             }
             let bit = (rel % self.blocks_per_group as u64) as usize;
@@ -486,6 +504,18 @@ impl Volume {
         out_dir: &Path,
         opts: &RecoverOptions,
     ) -> Result<RecoverStats> {
+        self.recover_deleted_correlated(src, out_dir, opts, &[])
+    }
+
+    /// Also search for missing-map text backed by an independent reference.
+    pub fn recover_deleted_correlated(
+        &self,
+        src: &Source,
+        out_dir: &Path,
+        opts: &RecoverOptions,
+        references: &[CorrelationReference],
+    ) -> Result<RecoverStats> {
+        CorrelationReference::validate(references)?;
         let mut found = BTreeMap::new();
         let mut directories = journal_names::DirectoryBlocks::default();
         self.walk(src, &mut found, &mut directories)?;
@@ -509,13 +539,18 @@ impl Volume {
             .chain(historical.into_values().flatten());
 
         let mut stats = RecoverStats::default();
+        let mut missing = Vec::new();
         let volume_bytes = self.total_blocks.saturating_mul(self.block_size);
         for (rel, inode) in candidates {
             let inode = match inode {
                 Some(i) => i,
                 None => {
                     // Report the name even when its extent map is missing.
-                    stats.record_skipped(rel, 0);
+                    if !references.is_empty() && self.version == "ext4" {
+                        missing.push(rel);
+                    } else {
+                        stats.record_skipped(rel, 0);
+                    }
                     continue;
                 }
             };
@@ -561,6 +596,9 @@ impl Volume {
                 Ok((path, digest)) => stats.record_recovered(path, size, Some(digest)),
                 _ => stats.record_skipped(rel, size),
             }
+        }
+        if !missing.is_empty() {
+            self.correlate_missing_text(src, out_dir, opts, missing, references, &mut stats)?;
         }
         Ok(stats)
     }
