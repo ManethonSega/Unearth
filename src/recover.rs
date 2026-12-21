@@ -145,11 +145,24 @@ pub struct RecoveredFile {
     /// Path relative to the volume root.
     pub path: PathBuf,
     pub size: u64,
-    /// Whether the data was successfully recovered (false = skipped/corrupt).
+    /// Whether the backend reported a successful recovery.
     pub recovered: bool,
-    /// SHA-256 of the recovered bytes, when they were written. `None` for
-    /// skipped files and for dry runs (where nothing is read or written).
+    /// Whether the entry is a candidate with unknown original content.
+    pub unverified: bool,
+    /// SHA-256 of the bytes written, when available.
     pub sha256: Option<[u8; 32]>,
+}
+
+impl RecoveredFile {
+    pub fn status(&self) -> &'static str {
+        if self.recovered {
+            "recovered"
+        } else if self.unverified {
+            "unverified"
+        } else {
+            "skipped"
+        }
+    }
 }
 
 /// Outcome of recovering deleted files from one volume.
@@ -157,6 +170,7 @@ pub struct RecoveredFile {
 pub struct RecoverStats {
     pub recovered: u64,
     pub bytes_recovered: u64,
+    pub unverified: u64,
     /// Entries that looked deleted but failed validation (bad cluster/size).
     pub skipped: u64,
     /// Per-file records (populated for the recovery report).
@@ -173,6 +187,19 @@ impl RecoverStats {
             path,
             size,
             recovered: true,
+            unverified: false,
+            sha256,
+        });
+    }
+
+    /// Record a candidate without incrementing recovery totals.
+    pub fn record_unverified(&mut self, path: PathBuf, size: u64, sha256: Option<[u8; 32]>) {
+        self.unverified += 1;
+        self.files.push(RecoveredFile {
+            path,
+            size,
+            recovered: false,
+            unverified: true,
             sha256,
         });
     }
@@ -184,6 +211,7 @@ impl RecoverStats {
             path,
             size,
             recovered: false,
+            unverified: false,
             sha256: None,
         });
     }

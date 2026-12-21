@@ -116,7 +116,7 @@ fn deleted_count(vol: &recover::Volume, source: &Source, requested: bool) -> Opt
     };
     Some(
         match vol.recover_deleted(source, std::path::Path::new("."), &opts) {
-            Ok(stats) => stats.recovered as i64,
+            Ok(stats) => (stats.recovered + stats.unverified) as i64,
             Err(_) => -1,
         },
     )
@@ -1018,9 +1018,8 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
     let mut total_recovered = 0u64;
     let mut total_bytes = 0u64;
     let mut total_skipped = 0u64;
-    // Report rows: (filesystem, volume offset, relative path, size, recovered,
-    // sha256-hex). The digest is empty for skipped files and dry runs.
-    let mut report_rows: Vec<(String, u64, String, u64, bool, String)> = Vec::new();
+    let mut total_unverified = 0u64;
+    let mut report_rows = Vec::new();
 
     for (i, vol) in volumes.iter().enumerate() {
         // Keep each volume's output separate to avoid path collisions.
@@ -1039,6 +1038,7 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
         total_recovered += stats.recovered;
         total_bytes += stats.bytes_recovered;
         total_skipped += stats.skipped;
+        total_unverified += stats.unverified;
 
         let label = vol.fs_label();
         let offset = vol.offset();
@@ -1047,14 +1047,14 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
                 .sha256
                 .map(|d| unearth::hash::to_hex(&d))
                 .unwrap_or_default();
-            report_rows.push((
-                label.clone(),
+            report_rows.push(UndeleteReportRow {
+                filesystem: label.clone(),
                 offset,
-                f.path.to_string_lossy().into_owned(),
-                f.size,
-                f.recovered,
+                path: f.path.to_string_lossy().into_owned(),
+                size: f.size,
+                status: f.status(),
                 sha,
-            ));
+            });
         }
     }
 
@@ -1070,9 +1070,10 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
         "Recovered"
     };
     println!(
-        "Done. {verb} {} deleted file(s), {} ({} skipped as unrecoverable).",
+        "Done. {verb} {} deleted file(s), {} ({} unverified candidates, {} skipped).",
         total_recovered,
         human_bytes(total_bytes),
+        total_unverified,
         total_skipped
     );
 
@@ -1087,6 +1088,7 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
             ("min_size", Sv::N(args.min_size)),
             ("recovered", Sv::N(total_recovered)),
             ("bytes_recovered", Sv::N(total_bytes)),
+            ("unverified", Sv::N(total_unverified)),
             ("skipped", Sv::N(total_skipped)),
             ("elapsed_ms", Sv::N(started.elapsed().as_millis() as u64)),
             ("timestamp_unix", Sv::N(unix_now())),
@@ -1137,6 +1139,7 @@ fn recover_all(args: RecoverArgs) -> Result<()> {
     let multi = volumes.len() > 1;
     let mut named_recovered = 0u64;
     let mut named_bytes = 0u64;
+    let mut named_unverified = 0u64;
     // Digests of everything undelete restored, so carving skips that content.
     let mut seen: HashSet<[u8; 32]> = HashSet::new();
     // Combined manifest rows: (kind, path-relative-to-output, size, sha256-hex).
@@ -1156,6 +1159,7 @@ fn recover_all(args: RecoverArgs) -> Result<()> {
         let st = vol.recover_deleted(&source, &out, &ropts)?;
         named_recovered += st.recovered;
         named_bytes += st.bytes_recovered;
+        named_unverified += st.unverified;
         for f in &st.files {
             if let Some(d) = f.sha256 {
                 seen.insert(d);
@@ -1169,7 +1173,12 @@ fn recover_all(args: RecoverArgs) -> Result<()> {
                 .sha256
                 .map(|d| unearth::hash::to_hex(&d))
                 .unwrap_or_default();
-            report_rows.push(("named", rel, f.size, sha));
+            let kind = if f.unverified {
+                "named_unverified"
+            } else {
+                "named"
+            };
+            report_rows.push((kind, rel, f.size, sha));
         }
     }
 
@@ -1275,9 +1284,10 @@ fn recover_all(args: RecoverArgs) -> Result<()> {
     eprintln!();
     if args.dry_run {
         println!(
-            "Dry run (nothing written). Undelete would recover {} named file(s), {}.",
+            "Dry run (nothing written). Undelete would recover {} named file(s), {} ({} unverified candidates).",
             named_recovered,
-            human_bytes(named_bytes)
+            human_bytes(named_bytes),
+            named_unverified
         );
         println!(
             "Carving would recover {} additional file(s), {} ({} duplicate(s) skipped).",
@@ -1287,9 +1297,10 @@ fn recover_all(args: RecoverArgs) -> Result<()> {
         );
     } else {
         println!(
-            "Done. Undelete recovered {} named file(s), {}.",
+            "Done. Undelete recovered {} named file(s), {} ({} unverified candidates).",
             named_recovered,
-            human_bytes(named_bytes)
+            human_bytes(named_bytes),
+            named_unverified
         );
         println!(
             "Carving recovered {} additional file(s), {} ({} duplicate(s) of already-recovered content skipped).",
@@ -1311,6 +1322,7 @@ fn recover_all(args: RecoverArgs) -> Result<()> {
             ("output", Sv::S(args.output.display().to_string())),
             ("named_recovered", Sv::N(named_recovered)),
             ("named_bytes", Sv::N(named_bytes)),
+            ("named_unverified", Sv::N(named_unverified)),
             ("unallocated_only", Sv::B(args.unallocated)),
             ("carved_recovered", Sv::N(carved_files)),
             ("carved_bytes", Sv::N(carved_bytes)),
@@ -1565,13 +1577,17 @@ fn write_summary(path: &std::path::Path, fields: &[(&str, Sv)]) -> Result<()> {
     Ok(())
 }
 
-/// Write a recovery report as CSV, or JSON when the path ends in `.json`. The
-/// `sha256` column is a forensic manifest: a verifiable digest of each
-/// recovered file's contents (empty for skipped files and dry runs).
-fn write_report(
-    path: &std::path::Path,
-    rows: &[(String, u64, String, u64, bool, String)],
-) -> Result<()> {
+struct UndeleteReportRow {
+    filesystem: String,
+    offset: u64,
+    path: String,
+    size: u64,
+    status: &'static str,
+    sha: String,
+}
+
+/// Report the extraction status separately from the digest of the emitted bytes.
+fn write_report(path: &std::path::Path, rows: &[UndeleteReportRow]) -> Result<()> {
     let is_json = path
         .extension()
         .map(|e| e.eq_ignore_ascii_case("json"))
@@ -1579,31 +1595,33 @@ fn write_report(
     let mut out = String::new();
     if is_json {
         out.push_str("[\n");
-        for (i, (fs, off, p, size, rec, sha)) in rows.iter().enumerate() {
+        for (i, row) in rows.iter().enumerate() {
             let comma = if i + 1 < rows.len() { "," } else { "" };
             out.push_str(&format!(
-                "  {{\"filesystem\": \"{}\", \"volume_offset\": {}, \"path\": \"{}\", \"size\": {}, \"recovered\": {}, \"sha256\": \"{}\"}}{}\n",
-                json_escape(fs),
-                off,
-                json_escape(p),
-                size,
-                rec,
-                sha,
+                "  {{\"filesystem\": \"{}\", \"volume_offset\": {}, \"path\": \"{}\", \"size\": {}, \"recovered\": {}, \"sha256\": \"{}\", \"status\": \"{}\"}}{}\n",
+                json_escape(&row.filesystem),
+                row.offset,
+                json_escape(&row.path),
+                row.size,
+                row.status == "recovered",
+                row.sha,
+                row.status,
                 comma
             ));
         }
         out.push_str("]\n");
     } else {
-        out.push_str("filesystem,volume_offset,path,size,recovered,sha256\n");
-        for (fs, off, p, size, rec, sha) in rows {
+        out.push_str("filesystem,volume_offset,path,size,recovered,sha256,status\n");
+        for row in rows {
             out.push_str(&format!(
-                "{},{},{},{},{},{}\n",
-                fs,
-                off,
-                csv_escape(p),
-                size,
-                rec,
-                sha
+                "{},{},{},{},{},{},{}\n",
+                row.filesystem,
+                row.offset,
+                csv_escape(&row.path),
+                row.size,
+                row.status == "recovered",
+                row.sha,
+                row.status
             ));
         }
     }

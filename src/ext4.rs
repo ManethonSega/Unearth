@@ -10,7 +10,7 @@
 //! This backend therefore walks the live directory tree, scans the slack inside
 //! each directory block for stale entries (the classic `extundelete` /
 //! `ext3grep` technique), and for any whose inode is now deleted but still has a
-//! readable block map, recovers the file with its original name and path.
+//! readable block map, extracts candidate bytes with the original name and path.
 //!
 //! ## Journal (jbd2) recovery
 //!
@@ -19,13 +19,15 @@
 //! holds an **older copy of that inode-table block** from before the delete,
 //! with the extents intact. This backend scans the jbd2 journal, collects the
 //! journaled copies of inode-table blocks, and when a deleted file's live inode
-//! has no usable block map it recovers the data from the journaled inode.
+//! has no usable block map it uses a journaled inode from the same generation.
 //!
 //! ## What this cannot do
 //!
 //! If neither the live inode nor any journaled copy has an intact block map (the
 //! journal wrapped around, or the inode was reused), the contents cannot be
 //! found from metadata alone — fall back to `scan` (carving).
+//! An ext4 extent map can still refer to overwritten free blocks. The digest of
+//! the extracted bytes identifies the candidate and cannot verify the original.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -42,6 +44,8 @@ const SUPERBLOCK_OFFSET: u64 = 1024;
 const EXT_MAGIC: u16 = 0xEF53;
 const INCOMPAT_FILETYPE: u32 = 0x0002;
 const INCOMPAT_64BIT: u32 = 0x0080;
+const RO_COMPAT_BIGALLOC: u32 = 0x0200;
+const BG_BLOCK_UNINIT: u16 = 0x0002;
 
 // Feature-flag masks used to tell ext2 / ext3 / ext4 apart, mirroring how
 // libblkid (util-linux) classifies a volume.
@@ -92,6 +96,9 @@ pub struct Volume {
     inode_tables: Vec<u64>,
     /// Block number of each group's block bitmap.
     block_bitmaps: Vec<u64>,
+    /// Groups whose bitmap contents are initialized.
+    initialized_block_bitmaps: Vec<bool>,
+    bigalloc: bool,
     /// Blocks per group (`s_blocks_per_group`).
     blocks_per_group: u32,
     /// First data block (`s_first_data_block`: 1 for 1 KiB blocks, else 0).
@@ -228,6 +235,7 @@ impl Volume {
         // source, so a corrupt `group_count` can't drive a huge reservation.
         let mut inode_tables = Vec::with_capacity((group_count as usize).min(4096));
         let mut block_bitmaps = Vec::with_capacity((group_count as usize).min(4096));
+        let mut initialized_block_bitmaps = Vec::with_capacity(block_bitmaps.capacity());
         for g in 0..group_count {
             let desc_off = gdt_start + g * desc_size;
             let mut d = vec![0u8; desc_size as usize];
@@ -250,6 +258,8 @@ impl Volume {
                 0
             };
             block_bitmaps.push(bb_lo | (bb_hi << 32));
+            let group_flags = u16::from_le_bytes([d[0x12], d[0x13]]);
+            initialized_block_bitmaps.push(group_flags & BG_BLOCK_UNINIT == 0);
         }
         if inode_tables.is_empty() {
             bail!("ext volume has no block groups");
@@ -288,6 +298,8 @@ impl Volume {
             journal_inum,
             inode_tables,
             block_bitmaps,
+            initialized_block_bitmaps,
+            bigalloc: feature_ro_compat & RO_COMPAT_BIGALLOC != 0,
             blocks_per_group,
             first_data_block,
             label,
@@ -361,6 +373,9 @@ impl Volume {
     /// Read one block into a reusable buffer (sized to the block, truncated to
     /// the bytes actually read). Avoids a fresh allocation per call.
     fn read_block_into(&self, src: &Source, block: u64, buf: &mut Vec<u8>) -> Result<()> {
+        if block >= self.total_blocks {
+            bail!("ext block outside the volume");
+        }
         buf.resize(self.block_size as usize, 0);
         let at = self
             .offset
@@ -481,18 +496,33 @@ impl Volume {
             if !opts.name_ok(crate::recover::file_name_of(&rel)) {
                 continue;
             }
-            if size == 0 || size > volume_bytes {
+            if size == 0 || size > volume_bytes || size > src.size {
+                stats.record_skipped(rel, size);
+                continue;
+            }
+            let is_ext4 = self.version == "ext4";
+            let blocks = match self.map_blocks(src, &inode, size.div_ceil(self.block_size)) {
+                Ok(blocks) => blocks,
+                Err(_) => {
+                    stats.record_skipped(rel, size);
+                    continue;
+                }
+            };
+            if is_ext4 && !self.candidate_blocks_are_free(src, &blocks) {
                 stats.record_skipped(rel, size);
                 continue;
             }
             if opts.dry_run {
-                stats.record_recovered(rel, size, None);
+                if is_ext4 {
+                    stats.record_unverified(rel, size, None);
+                } else {
+                    stats.record_recovered(rel, size, None);
+                }
                 continue;
             }
-            match self.write_file(src, out_dir, &rel, &inode, size) {
-                Ok((written, digest)) if written > 0 => {
-                    stats.record_recovered(rel, size, Some(digest))
-                }
+            match self.write_file(src, out_dir, &rel, &inode, size, &blocks) {
+                Ok((path, digest)) if is_ext4 => stats.record_unverified(path, size, Some(digest)),
+                Ok((path, digest)) => stats.record_recovered(path, size, Some(digest)),
                 _ => stats.record_skipped(rel, size),
             }
         }
@@ -507,16 +537,20 @@ impl Volume {
         journal: &HashMap<u64, Vec<Vec<u8>>>,
         ino: u32,
     ) -> Option<Vec<u8>> {
-        if let Ok(Some(live)) = self.read_inode(src, ino) {
-            if inode_has_blockmap(&live) {
-                return Some(live);
-            }
+        let live = self.read_inode(src, ino).ok()??;
+        if inode_has_blockmap(&live) {
+            return Some(live);
         }
-        self.journaled_inode(journal, ino)
+        self.journaled_inode(journal, ino, inode_generation(&live))
     }
 
     /// Look up a journaled copy of inode `ino` whose block map survived.
-    fn journaled_inode(&self, journal: &HashMap<u64, Vec<Vec<u8>>>, ino: u32) -> Option<Vec<u8>> {
+    fn journaled_inode(
+        &self,
+        journal: &HashMap<u64, Vec<Vec<u8>>>,
+        ino: u32,
+        generation: u32,
+    ) -> Option<Vec<u8>> {
         if ino == 0 {
             return None;
         }
@@ -532,7 +566,12 @@ impl Volume {
         for copy in copies {
             if within + self.inode_size as usize <= copy.len() {
                 let inode = copy[within..within + self.inode_size as usize].to_vec();
-                if inode_has_blockmap(&inode) {
+                if inode_generation(&inode) == generation
+                    && inode_mode(&inode) & MODE_FMT == MODE_REG
+                    && inode_links(&inode) > 0
+                    && inode_dtime(&inode) == 0
+                    && inode_has_blockmap(&inode)
+                {
                     return Some(inode);
                 }
             }
@@ -712,11 +751,10 @@ impl Volume {
                 out.push(DirEntry { ino, name });
             }
 
-            // Advance: for the first (live) entry use rec_len; afterwards step by
-            // the real entry size to uncover stale entries in the slack.
-            let real = round8(8 + name_len);
+            // Minimum ext directory record sizes are aligned to four bytes.
+            let real = round4(8 + name_len);
             let step = if first {
-                round8(8 + name_len).min(rec_len.max(8))
+                real.min(rec_len.max(8))
             } else {
                 real
             };
@@ -741,9 +779,12 @@ impl Volume {
         }
         let num_blocks = size.div_ceil(self.block_size);
         let blocks = self.map_blocks(src, inode, num_blocks)?;
+        self.read_mapped_data(src, size, &blocks)
+    }
 
+    fn read_mapped_data(&self, src: &Source, size: u64, blocks: &[u64]) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(size as usize);
-        for b in blocks {
+        for &b in blocks {
             let done = out.len() as u64;
             if done >= size {
                 break;
@@ -753,6 +794,9 @@ impl Volume {
             // Read straight into the output (sparse holes stay zero-filled).
             out.resize(base + take, 0);
             if b != 0 {
+                if b >= self.total_blocks {
+                    bail!("ext data block outside the volume");
+                }
                 let at = self
                     .offset
                     .saturating_add(b.saturating_mul(self.block_size));
@@ -765,6 +809,44 @@ impl Volume {
         }
         out.truncate(size as usize);
         Ok(out)
+    }
+
+    /// Reject ext4 candidates that use allocated data or unknown bitmap entries.
+    /// A free block can still have changed since deletion.
+    fn candidate_blocks_are_free(&self, src: &Source, blocks: &[u64]) -> bool {
+        if self.bigalloc {
+            return false; // These bitmaps describe clusters, not blocks.
+        }
+        let mut group = usize::MAX;
+        let mut bitmap = Vec::new();
+        for &block in blocks.iter().filter(|&&b| b != 0) {
+            if block < self.first_data_block || block >= self.total_blocks {
+                return false;
+            }
+            let relative = block - self.first_data_block;
+            let new_group = (relative / self.blocks_per_group as u64) as usize;
+            if group != new_group {
+                let Some(&bitmap_block) = self.block_bitmaps.get(new_group) else {
+                    return false;
+                };
+                if bitmap_block == 0
+                    || self.initialized_block_bitmaps.get(new_group) != Some(&true)
+                    || self.read_block_into(src, bitmap_block, &mut bitmap).is_err()
+                    || bitmap.len() != self.block_size as usize
+                {
+                    return false;
+                }
+                group = new_group;
+            }
+            let bit = (relative % self.blocks_per_group as u64) as usize;
+            if !bitmap
+                .get(bit / 8)
+                .is_some_and(|byte| byte & (1 << (bit % 8)) == 0)
+            {
+                return false;
+            }
+        }
+        group != usize::MAX
     }
 
     /// Map logical blocks 0..num_blocks to physical block numbers (0 = hole).
@@ -905,23 +987,33 @@ impl Volume {
         rel: &Path,
         inode: &[u8],
         size: u64,
-    ) -> Result<(u64, [u8; 32])> {
-        let data = self.read_file_data(src, inode, size)?;
-        if data.is_empty() {
-            return Ok((0, hash::digest(&data)));
+        blocks: &[u64],
+    ) -> Result<(PathBuf, [u8; 32])> {
+        let data = self.read_mapped_data(src, size, blocks)?;
+        if data.len() as u64 != size {
+            bail!("short read of deleted ext file");
         }
         let target = unique_path(out_dir, rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut out = fs::File::create(&target)?;
-        out.write_all(&data)?;
-        out.flush().ok();
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)?;
+        if let Err(err) = out.write_all(&data).and_then(|()| out.flush()) {
+            drop(out);
+            let _ = fs::remove_file(&target);
+            return Err(err.into());
+        }
         // Restore timestamps from the inode (Unix seconds).
         let mtime = crate::times::from_unix(inode_mtime(inode));
         let atime = crate::times::from_unix(inode_atime(inode));
         crate::times::apply(&out, mtime, atime);
-        Ok((data.len() as u64, hash::digest(&data)))
+        Ok((
+            target.strip_prefix(out_dir)?.to_path_buf(),
+            hash::digest(&data),
+        ))
     }
 }
 
@@ -948,6 +1040,9 @@ fn inode_mtime(inode: &[u8]) -> u32 {
 fn inode_flags(inode: &[u8]) -> u32 {
     u32::from_le_bytes([inode[0x20], inode[0x21], inode[0x22], inode[0x23]])
 }
+fn inode_generation(inode: &[u8]) -> u32 {
+    u32::from_le_bytes([inode[0x64], inode[0x65], inode[0x66], inode[0x67]])
+}
 fn dir_size(inode: &[u8]) -> u64 {
     u32::from_le_bytes([inode[4], inode[5], inode[6], inode[7]]) as u64
 }
@@ -958,8 +1053,8 @@ fn reg_size(inode: &[u8]) -> u64 {
     lo | (hi << 32)
 }
 
-fn round8(n: usize) -> usize {
-    n.div_ceil(8) * 8
+fn round4(n: usize) -> usize {
+    n.div_ceil(4) * 4
 }
 
 /// Read a big-endian u32 at `off` (journal fields are big-endian); 0 if short.
@@ -980,6 +1075,7 @@ fn inode_has_blockmap(inode: &[u8]) -> bool {
     let i_block = &inode[0x28..0x28 + 60];
     if inode_flags(inode) & FLAG_EXTENTS != 0 {
         u16::from_le_bytes([i_block[0], i_block[1]]) == EXTENT_MAGIC
+            && u16::from_le_bytes([i_block[2], i_block[3]]) != 0
     } else {
         i_block.iter().any(|&b| b != 0)
     }
@@ -1124,11 +1220,11 @@ mod tests {
     }
 
     #[test]
-    fn round8_rounds_up() {
-        assert_eq!(round8(0), 0);
-        assert_eq!(round8(1), 8);
-        assert_eq!(round8(8), 8);
-        assert_eq!(round8(9), 16);
+    fn round4_rounds_up() {
+        assert_eq!(round4(0), 0);
+        assert_eq!(round4(1), 4);
+        assert_eq!(round4(8), 8);
+        assert_eq!(round4(9), 12);
     }
 
     #[test]
@@ -1143,8 +1239,10 @@ mod tests {
         // EXTENTS flag set but no extent magic => unusable.
         inode[0x20..0x24].copy_from_slice(&FLAG_EXTENTS.to_le_bytes());
         assert!(!inode_has_blockmap(&inode));
-        // ...with the extent magic => usable.
+        // A deleted extent root can retain its magic while empty.
         inode[0x28..0x2A].copy_from_slice(&EXTENT_MAGIC.to_le_bytes());
+        assert!(!inode_has_blockmap(&inode));
+        inode[0x2A..0x2C].copy_from_slice(&1u16.to_le_bytes());
         assert!(inode_has_blockmap(&inode));
 
         // Indirect (no extents) with a non-zero block pointer => usable.

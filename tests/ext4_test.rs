@@ -44,6 +44,7 @@ fn write_superblock(img: &mut [u8]) {
 
 fn write_gdt(img: &mut [u8]) {
     let d = GDT_BLOCK * BS;
+    img[d..d + 4].copy_from_slice(&3u32.to_le_bytes()); // block bitmap
     img[d + 8..d + 12].copy_from_slice(&(INODE_TABLE_BLOCK as u32).to_le_bytes());
     // inode table
 }
@@ -171,7 +172,7 @@ fn recovers_deleted_ext4_files() {
         "logs",
         2,
     );
-    write_dirent(&mut img, ROOT_DIR_BLOCK, 40, 11, 24, "photo.raw", 1); // stale (deleted)
+    write_dirent(&mut img, ROOT_DIR_BLOCK, 36, 11, 20, "photo.raw", 1); // stale (deleted)
 
     // logs directory: ".", "..", live "readme", and a stale "app.log".
     write_dirent(&mut img, LOGS_DIR_BLOCK, 0, 13, 12, ".", 2);
@@ -219,7 +220,9 @@ fn recovers_deleted_ext4_files() {
             &unearth::recover::RecoverOptions::default(),
         )
         .unwrap();
-    assert_eq!(stats.recovered, 2, "photo.raw and logs/app.log");
+    assert_eq!(stats.recovered, 0);
+    assert_eq!(stats.unverified, 2, "photo.raw and logs/app.log");
+    assert!(stats.files.iter().all(|file| file.status() == "unverified"));
 
     assert_eq!(std::fs::read(out_dir.join("photo.raw")).unwrap(), photo);
     assert_eq!(

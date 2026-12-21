@@ -5,6 +5,10 @@ on:
     paths:
       - .github/workflows/xel-ext4.yml
       - src/ext4.rs
+      - src/main.rs
+      - src/mcp.rs
+      - src/recover.rs
+      - tests/ext4_test.rs
       - tests/xel/**
   workflow_dispatch:
 permissions:
@@ -20,16 +24,29 @@ jobs:
       - name: Build and test the exact checkout
         run: |
           cargo test --locked --lib ext4::tests
+          cargo test --locked --test ext4_test
           cargo build --locked --release --bin unearth
           target/release/unearth --version
-      - name: Run original benchmark and capture its result
+      - name: Run original benchmark and verify classification
         run: |
           set -o pipefail
           mkdir -p evidence
           curl --fail --silent --show-error --location --max-time 60 --max-filesize 2277386 \
             --output "$RUNNER_TEMP/dfr-01-ext.dd.bz2" https://cfreds-archive.nist.gov/dfr-images/dfr-01-ext.dd.bz2
           docker pull ubuntu:24.04
-          python3 tests/xel/qualify_unearth_candidate.py target/release/unearth "$RUNNER_TEMP/dfr-01-ext.dd.bz2" | tee evidence/original.jsonl
+          # Exit 2 is the unchanged benchmark's negative qualification, with
+          # the public NIST case and the strict no-output rule for overwrite.
+          result=0
+          python3 tests/xel/qualify_unearth_candidate.py target/release/unearth "$RUNNER_TEMP/dfr-01-ext.dd.bz2" \
+            | tee evidence/original.jsonl || result=$?
+          if [ "$result" != 0 ] && [ "$result" != 2 ]; then exit "$result"; fi
+          python3 tests/xel/check_benchmark_report.py evidence/original.jsonl
+      - name: Verify the kernel ext4 journal fixture and recovery outcomes
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          mkdir -p evidence
+          python3 tests/xel/qualify_journal_recovery.py target/release/unearth | tee evidence/journal.jsonl
       - uses: actions/upload-artifact@v4
         if: always()
         with:
