@@ -4,9 +4,10 @@
 
 ## Xel fork status
 
-The fork's `main` branch includes the Unearth 0.4.1 repairs. See the
-[fork status](FORK_STATUS.md) for the findings, verification and remaining
-limits, and the [fork install guide](#install-the-unearth-fork) to build it.
+The fork’s `main` branch includes the Unearth 0.4.1 repairs, journal-based
+ext4 filename recovery, and [reference-backed ext4 text recovery](#reference-backed-ext4-recovery).
+See the [verified test results](FORK_STATUS.md#verification-on-main) and the
+[fork install guide](#install-the-unearth-fork).
 
 `unearth` is a dependency-light, **read-only** data-recovery and disk-forensics
 toolkit in pure Rust. It brings back deleted and lost files — by
@@ -63,18 +64,18 @@ each file under the **contiguous-allocation** assumption (the common case for
 cameras/SD cards; exFAT additionally follows the FAT for files flagged as
 fragmented), then restores them to their original folder paths.
 
-**ext2/ext3/ext4** (Linux drives). ext is the trickiest case. On deletion the
-inode's link count is cleared and the directory entry is unlinked by folding its
-space into the previous entry — but the removed entry's **name and inode number**
-usually remain in the directory block's *slack space*, and the inode's **extent
-tree** (or ext2/3 block pointers) often survives. `unearth` walks the live
-directory tree, scans that slack for stale entries, and recovers any whose inode
-is now deleted but still has a readable block map. When ext4 has *zeroed* the
-live inode's extent tree on deletion, it scans the filesystem **journal
-(jbd2)** for an older copy of the inode-table block — which usually still has
-the extents — and recovers from that. Only when neither the live inode nor any
-journaled copy has an intact block map (the journal wrapped, or the inode was
-reused) is the file unrecoverable by metadata; fall back to `scan`.
+**ext2/ext3/ext4** (Linux drives). `unearth` walks reachable directories for
+surviving deleted entries and reads their inode block maps. For ext4, a
+checksummed, committed JBD2 v3 directory record can restore a filename erased
+from the live directory when the journal also preserves matching inode evidence.
+The journal name takes precedence over stale directory bytes, and ambiguous
+paths are skipped. Ext4 candidates with currently allocated data blocks are
+skipped. A free block can still contain overwritten data, so ext4 exports are
+reported as `unverified`.
+
+When the ext4 block map is missing, try
+[reference-backed ext4 recovery](#reference-backed-ext4-recovery) for eligible
+text files. Use `scan` for signature carving when filesystem evidence is unavailable.
 
 **HFS+/HFSX** (Mac drives). Every file and folder lives in the **catalog file**,
 a B-tree whose leaf nodes hold one record per object — its name, CNID, and the
@@ -95,6 +96,41 @@ tree was itself rewritten after deletion) is it reported skipped; fall back to
 Mac media and hybrid CDs, where the partition begins with an HFS `BD` master
 directory block pointing at the real HFS+ volume) is followed transparently to
 the embedded volume.
+
+### Reference-backed ext4 recovery
+
+Use this opt-in mode when the deleted relative path is still discoverable,
+its original block map is missing, and you have a trusted record of the
+original file’s exact byte length and SHA-256 digest. Use an independent record
+such as a backup manifest. Each `--correlation-reference` takes one
+`PATH:SIZE:SHA256` value, with the path relative to the ext4 volume and the
+size in bytes. Repeat the flag for up to 16 distinct paths.
+
+This example uses the independently known reference for `Botein.txt` on the
+extracted NIST DFR-01 ext4 partition image. For your own files, substitute
+your saved image and original reference. When using a whole-disk image, run
+`unearth info` on it and select the ext4 partition with `--volume N` in place
+of `--offset 0`. Add `--dry-run` to preview without exporting files. Keep the
+output directory and report on separate storage from the original media.
+
+```sh
+unearth undelete ./nist-ext4-partition.dd --offset 0 \
+  --output ./recovered-nist --report ./recovery.json \
+  --correlate-missing-text \
+  --correlation-reference 'Botein.txt:712:ff736588517912e854040ac0616ffe966f6cb915fc1fce5247579ac3e6f7d2db'
+```
+
+The search is limited to clean, non-bigalloc ext4 volumes up to 512 MiB and
+single-block `.txt` files with a supported ASCII basename. The basename must
+appear twice as a complete token, with the first mention starting within the
+first 256 bytes. Unearth checks initialized free blocks, requires a unique
+match at the supplied length and digest, and skips paths without a reference.
+In the JSON report, these exports are `method: "content-correlated"`,
+`status: "unverified"`, and `recovered: false`. The digest confirms the exported
+bytes match the reference. The deletion history and original block location
+remain unknown.
+
+[Verified results](FORK_STATUS.md#verification-on-main) · [Fixture instructions](tests/xel/README.md#independent-content-correlation-benchmark)
 
 ### `scan` — signature-based file carving
 
@@ -1008,10 +1044,9 @@ Common to both strategies:
   preserve the full name.
 - NTFS and ext reconstruct fragmented files (explicit cluster/extent maps); FAT
   and exFAT assume contiguous data, so badly fragmented files may be partial.
-- ext only: when ext4 zeroes the live inode's extents on deletion, recovery
-  falls back to an older inode-table copy in the **journal (jbd2)**. If the
-  journal has wrapped past it (or the inode was reused), the file is
-  unrecoverable by metadata — use `scan`.
+- Ext4 can use surviving journal metadata for filenames and block maps. If
+  the map is missing, [reference-backed ext4 recovery](#reference-backed-ext4-recovery)
+  can find eligible text candidates. Those candidates have unknown timestamps.
 - HFS+ only: recovers deleted files from stale **catalog** records left in
   B-tree leaf-node free space, with original folder paths rebuilt from the live
   catalog hierarchy. It follows the eight extents stored inline in the record

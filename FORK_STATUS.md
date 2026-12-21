@@ -9,8 +9,9 @@ reference. The fork has no published GitHub release. This work remains isolated
 from Xel USB Importer.
 
 - [Upstream 0.4.1 baseline](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686)
-- [Qualified commit `3d231b3055cf9c1966da67339dbf91ff9aac27e8`](https://github.com/ManethonSega/Unearth/commit/3d231b3055cf9c1966da67339dbf91ff9aac27e8)
-- [Changes from 0.4.1](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...3d231b3055cf9c1966da67339dbf91ff9aac27e8)
+- [Latest qualified main commit `83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6c08fdacb3819e3114554a2dfed47b57)
+- [Original repair qualification commit `3d231b3`](https://github.com/ManethonSega/Unearth/commit/3d231b3055cf9c1966da67339dbf91ff9aac27e8)
+- [Changes from 0.4.1 through the latest qualification](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...83e7da2e6c08fdacb3819e3114554a2dfed47b57)
 - [Installation from main](README.md#install-the-unearth-fork)
 
 ## Findings and repairs
@@ -21,13 +22,21 @@ from Xel USB Importer.
 | Imaging and carving could resume against stale state or a different input. | Version 2 checkpoints bind the operation to the source and its configuration. Imaging binds the destination and byte range, synchronizes written data, then atomically publishes the checkpoint. Carving also checks its options and the saved outputs. |
 | ext4 reported overwritten contents as recovered. | ext4 candidate exports are reported as `unverified` with `recovered: false`. Currently allocated extents are skipped, and unwritten extents are exported as logical zeros. |
 | A deleted ext4 filename could disappear from the live directory or conflict with stale directory bytes. | Unearth checks committed, checksummed JBD2 v3 directory and inode evidence. It prefers the journal name over stale directory bytes and suppresses ambiguous paths. |
+| Repeated filename mentions could match unrelated text, and inferred lengths could include stale bytes or drop original trailing zero bytes. | Reference-backed ext4 recovery matches the original path, byte length, and SHA-256 against a unique free block. It skips uninitialized block groups and reuses a scan buffer. |
 | FAT, NTFS and exFAT could publish incomplete files. | A short read discards the staged file and records a skipped export. |
 | The installer could select upstream instead of the repaired fork. | The fork installer defaults to building `main` and accepts `UNEARTH_REF` to pin the qualified commit. |
 
 ## Verification on main
 
-- [Full CI on main](https://github.com/ManethonSega/Unearth/actions/workflows/ci.yml?query=branch%3Amain)
-- [ext4 qualification on main](https://github.com/ManethonSega/Unearth/actions/workflows/xel-ext4.yml?query=branch%3Amain)
+Verified on [`83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6c08fdacb3819e3114554a2dfed47b57) after merging [PR #4](https://github.com/ManethonSega/Unearth/pull/4).
+
+| Check | Result |
+| --- | --- |
+| Full Rust CI | 555 tests passed, zero failed or ignored. Formatting, Clippy, and the heap example check passed. [CI run](https://github.com/ManethonSega/Unearth/actions/runs/50888611094) |
+| Generated ext4 images | Ten cases passed, with five exact exports and five refusals. The tests covered both 1 KiB and 4 KiB blocks, unrelated mentions, altered content of the same size, stale bytes after EOF, original trailing zero bytes, duplicates, allocated blocks, and missing references. All source hashes stayed unchanged. [Ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/50888611277) |
+| Kernel ext4 journal | Nine cases passed. The unmodified kernel fixture recovered the original `journal.txt` filename and all 8,192 bytes after its live entry was wiped. All nine source hashes stayed unchanged. [Ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/50888611277) |
+| Public NIST DFR-01 | Reference-backed recovery exported the exact 712-byte `Botein.txt`. Duplicate, allocated and erased controls produced no export. Source hashes stayed unchanged. [Ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/50888611277) |
+| Original metadata-only benchmark | The reporting check passed. The strict recovery gate still exits 2 because the fixture has no usable historical map for `Botein.txt` and an overwritten free-block candidate can still be exported as unverified. [Ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/50888611277) |
 
 ## Original repair qualification
 
@@ -88,7 +97,8 @@ that stage pinned `42531215e68450bb10534649e7713d43fcafa2f8`.
 
 The fork requires a known original relative path, byte length, and SHA-256
 for missing-map text exports. Supply these with `--correlation-reference`
-when opting in with `--correlate-missing-text`.
+when opting in with `--correlate-missing-text`. See the
+[README command and reference format](README.md#reference-backed-ext4-recovery).
 Repeated filename mentions remain a search filter. When the path lacks an
 independent reference, the tool reports a skip and does not scan for that file.
 Duplicate exact free-block matches and allocated blocks are also skipped.
@@ -96,15 +106,11 @@ The report stays `unverified` and `content-correlated` because the scan cannot
 establish deletion history or the original extent. Ordinary metadata recovery
 still works independently.
 
-The local comparison used ten separately formatted ext4 fixtures with 1 KiB
-and 4 KiB blocks. The earlier scanner accepted unrelated filename mentions and
-same-length altered content, appended stale bytes after EOF, and discarded
-original trailing zero bytes. The follow-up returned five exact matches and
-skipped five negative cases. Every source hash stayed unchanged. On the 192 MiB
-sparse fixture, bytes read through the broker fell from 188,935,168 to 29,617,152
-and read requests fell from 253 to 102. Both runs returned the same exact file.
-This comparison measures one sparse layout. The 512 MiB search ceiling and
-single-block text scope remain in place.
+The local before-and-after comparison used the same generated fixtures. On the
+192 MiB sparse image, broker reads fell from 188,935,168 to 29,617,152 bytes
+(84% fewer), and requests fell from 253 to 102. Both builds returned the exact
+same file. The result measures one sparse layout. The 512 MiB search ceiling
+and single-block text scope still apply.
 
 [Reproduction commands](tests/xel/README.md#independent-content-correlation-benchmark)
 
