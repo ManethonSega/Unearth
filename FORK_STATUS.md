@@ -9,9 +9,10 @@ reference. The fork has no published GitHub release. This work remains isolated
 from Xel USB Importer.
 
 - [Upstream 0.4.1 baseline](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686)
-- [Latest qualified main commit `83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6c08fdacb3819e3114554a2dfed47b57)
+- [Metadata-only overwrite handling qualification](#metadata-only-overwrite-handling)
+- [Reference-backed recovery milestone `83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6c08fdacb3819e3114554a2dfed47b57)
 - [Original repair qualification commit `3d231b3`](https://github.com/ManethonSega/Unearth/commit/3d231b3055cf9c1966da67339dbf91ff9aac27e8)
-- [Changes from 0.4.1 through the latest qualification](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...83e7da2e6c08fdacb3819e3114554a2dfed47b57)
+- [Changes from 0.4.1 through PR #4](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...83e7da2e6c08fdacb3819e3114554a2dfed47b57)
 - [Installation from main](README.md#install-the-unearth-fork)
 
 ## Findings and repairs
@@ -20,7 +21,7 @@ from Xel USB Importer.
 | --- | --- |
 | An imaging output or sidecar could alias the source. | Imaging rejects source aliases before writing and locks the output while active. |
 | Imaging and carving could resume against stale state or a different input. | Version 2 checkpoints bind the operation to the source and its configuration. Imaging binds the destination and byte range, synchronizes written data, then atomically publishes the checkpoint. Carving also checks its options and the saved outputs. |
-| ext4 reported overwritten contents as recovered. | ext4 candidate exports are reported as `unverified` with `recovered: false`. Currently allocated extents are skipped, and unwritten extents are exported as logical zeros. |
+| ext4 could export overwritten free blocks using a deleted file’s old map. | Unearth reports these metadata candidates without exporting their bytes by default. Explicit inspection exports remain `unverified` with `recovered: false`. Currently allocated extents are skipped, and fully unwritten extents still export logical zeros. |
 | A deleted ext4 filename could disappear from the live directory or conflict with stale directory bytes. | Unearth checks committed, checksummed JBD2 v3 directory and inode evidence. It prefers the journal name over stale directory bytes and suppresses ambiguous paths. |
 | Repeated filename mentions could match unrelated text, and inferred lengths could include stale bytes or drop original trailing zero bytes. | Reference-backed ext4 recovery matches the original path, byte length, and SHA-256 against a unique free block. It skips uninitialized block groups and reuses a scan buffer. |
 | FAT, NTFS and exFAT could publish incomplete files. | A short read discards the staged file and records a skipped export. |
@@ -28,7 +29,9 @@ from Xel USB Importer.
 
 ## Verification on main
 
-Verified on [`83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6c08fdacb3819e3114554a2dfed47b57) after merging [PR #4](https://github.com/ManethonSega/Unearth/pull/4).
+See the [main CI runs](https://github.com/ManethonSega/Unearth/actions/workflows/ci.yml?query=branch%3Amain), the [main ext4 qualification runs](https://github.com/ManethonSega/Unearth/actions/workflows/xel-ext4.yml?query=branch%3Amain), and the [overwrite handling results](#metadata-only-overwrite-handling) for PR #6.
+
+The table below records [PR #4](https://github.com/ManethonSega/Unearth/pull/4) on [`83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6c08fdacb3819e3114554a2dfed47b57), before the default export policy introduced in PR #6.
 
 | Check | Result |
 | --- | --- |
@@ -54,8 +57,7 @@ Verified on [`83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6
 
 ## Metadata-only overwrite handling
 
-The standalone safety candidate was tested against the original benchmark
-inputs. In the NIST DFR-01 image, directory slack names `Botein.txt` at inode
+The overwrite handling in [PR #6](https://github.com/ManethonSega/Unearth/pull/6) was tested against the original benchmark inputs. In the NIST DFR-01 image, directory slack names `Botein.txt` at inode
 13. The live inode and its sole descriptor-referenced journal copy have the
 same generation (`406633874`), zero size, and zero extent entries. The old
 journal descriptor names inode-table block 293 and its payload at journal
