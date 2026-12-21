@@ -45,3 +45,34 @@ The fixture creates a regular ext4 image, mounts only that image to create and d
 The retained-name control keeps the kernel-generated inode, journal and block allocation state. It replaces only the live root directory block with the corresponding directory block from an offline deletion of the pre-deletion image. A conflicting-slack control checks that the committed filename takes precedence. Other controls use copies of the unmodified image to exercise overwritten and allocated blocks, a missing journal, a removed commit, a corrupted directory payload and an inode-generation mismatch. Unearth scans each copy read-only with no network.
 
 Filename recovery uses JBD2 v3 full transactions and ext4 checksummed leaf blocks belonging to a directory still reachable by its current path. A committed directory entry must match an allocated historical inode of the same generation as the currently deleted inode. The extent map can come from that transaction or a later committed record of the same inode generation. Multiple credible paths for an inode are treated as ambiguous. Recovery depends on the relevant journal records surviving, and extracted bytes remain `unverified`.
+
+## Independent content correlation benchmark
+
+Run `python3 tests/xel/qualify_content_correlation.py target/release/unearth`
+on Linux with e2fsprogs. Add `--baseline /path/to/old/unearth` to compare against
+the earlier correlation implementation. The harness independently formats ext4
+images with two block sizes, writes and reads back known files, then deletes
+them and clears the old inode's map and size. It tests stale bytes past EOF,
+original trailing zero bytes, unrelated text that names the file, same-size
+changed contents, duplicate and allocated copies, and the absence of an
+independent reference. The sparse-volume run counts bytes and requests through
+the Unearth socket reader. It checks every input hash before and after runs.
+
+`qualify_missing_map.py` separately reruns the public NIST exact-content and
+negative controls. It supplies the known original path, 712-byte length, and
+reference digest through the public CLI. The metadata-only benchmark is
+unchanged.
+
+## Reference-backed missing-map search
+
+Use `--correlate-missing-text` with `--correlation-reference PATH:SIZE:SHA256`.
+The reference should come from a trusted record created independently of the
+candidate bytes. Use the relative path within the ext4 volume and the exact
+original byte length. The command accepts up to 16 distinct paths. It skips
+missing-map names without references, while ordinary metadata recovery still
+runs. A single block must contain the basename twice and match the supplied
+length and digest. A duplicate exact free-block match is skipped. Exported
+candidates remain unverified as filesystem recovery evidence. The supplied
+reference verifies the returned bytes and does not establish deletion history
+or the original extent location. The search keeps the 512 MiB clean-volume
+limit and does not use unknown or uninitialized allocation bitmaps.

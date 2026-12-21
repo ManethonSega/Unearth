@@ -999,6 +999,9 @@ fn scan(args: ScanArgs) -> Result<()> {
 
 fn undelete(args: UndeleteArgs) -> Result<()> {
     let started = std::time::Instant::now();
+    if args.correlate_missing_text && args.correlation_reference.is_empty() {
+        eprintln!("Content correlation skipped. Supply an independent --correlation-reference.");
+    }
     #[cfg(target_os = "linux")]
     let source = if let Some(size) = args.broker_size {
         if args.offset != Some(0) || args.source != std::path::Path::new("broker") {
@@ -1066,7 +1069,7 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
         );
         let stats = match vol {
             recover::Volume::Ext(v) if args.correlate_missing_text => {
-                v.recover_deleted_correlated(&source, &out, &opts)?
+                v.recover_deleted_correlated(&source, &out, &opts, &args.correlation_reference)?
             }
             _ => vol.recover_deleted(&source, &out, &opts)?,
         };

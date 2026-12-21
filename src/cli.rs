@@ -324,10 +324,17 @@ pub struct UndeleteArgs {
     #[arg(value_name = "SOURCE")]
     pub source: PathBuf,
 
-    /// Optional content correlation for small missing-map ext4 text candidates.
-    /// Names and lengths are inferred, never evidence of original integrity.
+    /// Search for small missing-map ext4 text candidates backed by references.
     #[arg(long)]
     pub correlate_missing_text: bool,
+
+    /// Independent original path, byte length and SHA-256. Repeat for up to 16 files.
+    #[arg(
+        long,
+        requires = "correlate_missing_text",
+        value_name = "PATH:SIZE:SHA256"
+    )]
+    pub correlation_reference: Vec<unearth::ext4::CorrelationReference>,
 
     /// Internal broker: inherited socket on stdin, size of its selected slice.
     #[cfg(target_os = "linux")]

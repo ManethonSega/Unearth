@@ -36,6 +36,7 @@ def main(binary, archive):
             stamp = sha(candidate)
             subprocess.run([binary, "undelete", str(candidate), "--offset", "0", "--output",
                             str(out), "--report", str(report), "--correlate-missing-text",
+                            "--correlation-reference", f"Botein.txt:712:{EXPECTED_SHA}",
                             "--max-size", "16777216", *options], check=True, timeout=120)
             rows = json.loads(report.read_text())
             assert sha(candidate) == stamp
@@ -90,6 +91,7 @@ def main(binary, archive):
             rows, out=recover(altered,label)
             assert not any(e["method"]=="content-correlated" for e in rows), rows
             assert not (out/"Botein.txt").exists()
+            altered.unlink()
             print("NIST_CONTENT_NEGATIVE",label,"passed",flush=True)
         assert sha(image)==before
 

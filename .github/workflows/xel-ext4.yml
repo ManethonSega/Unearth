@@ -1,7 +1,7 @@
 name: Xel ext4 qualification
 on:
   push:
-    branches: [main, xel/ext4-recovery-0.4.1, xel/missing-map-broker]
+    branches: [main, xel/missing-map-broker, xel/ext4-correlation-qualification]
     paths:
       - .github/workflows/xel-ext4.yml
       - Cargo.lock
@@ -49,6 +49,11 @@ jobs:
           if [ "$result" != 0 ] && [ "$result" != 2 ]; then exit "$result"; fi
           python3 tests/xel/check_benchmark_report.py evidence/original.jsonl
           python3 tests/xel/qualify_missing_map.py target/release/unearth "$RUNNER_TEMP/dfr-01-ext.dd.bz2" | tee evidence/missing-map.jsonl
+      - name: Benchmark independent ext4 text correlation
+        run: |
+          set -o pipefail
+          mkdir -p evidence
+          python3 tests/xel/qualify_content_correlation.py target/release/unearth | tee evidence/content-correlation.jsonl
       - name: Verify the kernel ext4 journal fixture and recovery outcomes
         if: ${{ !cancelled() }}
         run: |

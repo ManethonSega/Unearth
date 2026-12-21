@@ -43,7 +43,10 @@ use crate::hash::HashingWriter;
 use crate::recover::{RecoverOptions, RecoverStats};
 use crate::source::Source;
 
+mod correlation;
 mod journal_names;
+
+pub use correlation::CorrelationReference;
 
 const SUPERBLOCK_OFFSET: u64 = 1024;
 const EXT_MAGIC: u16 = 0xEF53;
@@ -443,6 +446,14 @@ impl Volume {
     /// block is free). Carving these recovers deleted data without re-finding
     /// blocks still allocated to live files.
     pub fn free_extents(&self, src: &Source) -> Result<Vec<(u64, u64)>> {
+        self.free_extents_inner(src, false)
+    }
+
+    fn free_extents_inner(
+        &self,
+        src: &Source,
+        require_initialized: bool,
+    ) -> Result<Vec<(u64, u64)>> {
         if self.blocks_per_group == 0 {
             return Ok(Vec::new());
         }
@@ -458,7 +469,14 @@ impl Volume {
                     Some(&b) => b,
                     None => break,
                 };
-                bitmap = self.read_block(src, bmp_block)?;
+                if require_initialized
+                    && (bmp_block == 0
+                        || self.initialized_block_bitmaps.get(group as usize) != Some(&true))
+                {
+                    block = block.saturating_add(u64::from(self.blocks_per_group));
+                    continue;
+                }
+                self.read_block_into(src, bmp_block, &mut bitmap)?;
                 cur_group = group;
             }
             let bit = (rel % self.blocks_per_group as u64) as usize;
@@ -486,26 +504,18 @@ impl Volume {
         out_dir: &Path,
         opts: &RecoverOptions,
     ) -> Result<RecoverStats> {
-        self.recover_deleted_inner(src, out_dir, opts, false)
+        self.recover_deleted_correlated(src, out_dir, opts, &[])
     }
 
-    /// An explicitly requested heuristic, never metadata recovery.
+    /// Also search for missing-map text backed by an independent reference.
     pub fn recover_deleted_correlated(
         &self,
         src: &Source,
         out_dir: &Path,
         opts: &RecoverOptions,
+        references: &[CorrelationReference],
     ) -> Result<RecoverStats> {
-        self.recover_deleted_inner(src, out_dir, opts, true)
-    }
-
-    fn recover_deleted_inner(
-        &self,
-        src: &Source,
-        out_dir: &Path,
-        opts: &RecoverOptions,
-        correlate: bool,
-    ) -> Result<RecoverStats> {
+        CorrelationReference::validate(references)?;
         let mut found = BTreeMap::new();
         let mut directories = journal_names::DirectoryBlocks::default();
         self.walk(src, &mut found, &mut directories)?;
@@ -536,7 +546,7 @@ impl Volume {
                 Some(i) => i,
                 None => {
                     // Report the name even when its extent map is missing.
-                    if correlate && self.version == "ext4" {
+                    if !references.is_empty() && self.version == "ext4" {
                         missing.push(rel);
                     } else {
                         stats.record_skipped(rel, 0);
@@ -588,110 +598,9 @@ impl Volume {
             }
         }
         if !missing.is_empty() {
-            self.correlate_missing_text(src, out_dir, opts, missing, &mut stats)?;
+            self.correlate_missing_text(src, out_dir, opts, missing, references, &mut stats)?;
         }
         Ok(stats)
-    }
-
-    /// Search only small, clean, non-bigalloc volumes and only a bounded set
-    /// of missing names. A free single block with repeated exact basename and
-    /// zero padding provides a content candidate, NOT a historical extent,
-    /// original filename, or known original length. Duplicate hits are refused.
-    fn correlate_missing_text(
-        &self,
-        src: &Source,
-        out_dir: &Path,
-        opts: &RecoverOptions,
-        missing: Vec<PathBuf>,
-        stats: &mut RecoverStats,
-    ) -> Result<()> {
-        const MAX_VOLUME: u64 = 512 * 1024 * 1024;
-        const MAX_NAMES: usize = 16;
-        let mut hits: Vec<Option<Vec<u8>>> = vec![None; missing.len()];
-        let mut ambiguous = vec![false; missing.len()];
-        let mut seen = vec![false; missing.len()];
-        let names: Vec<_> = missing
-            .iter()
-            .map(|p| crate::recover::file_name_of(p).as_bytes())
-            .collect();
-        if self.clean
-            && !self.bigalloc
-            && self.size() <= MAX_VOLUME
-            && missing.len() <= MAX_NAMES
-            && opts.time_ok(None)
-        {
-            for (start, length) in self.free_extents(src)? {
-                let mut pos = start;
-                let end = start
-                    .checked_add(length)
-                    .ok_or_else(|| anyhow::anyhow!("free extent overflow"))?;
-                while pos < end {
-                    let n = (end - pos).min(1024 * 1024) as usize;
-                    let mut data = vec![0; n];
-                    if src.read_at(pos, &mut data)? != n {
-                        bail!("short read during missing-text correlation");
-                    }
-                    for (i, block) in data.chunks_exact(self.block_size as usize).enumerate() {
-                        let Some(text) = padded_text(block) else {
-                            continue;
-                        };
-                        let matches: Vec<_> = names
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(j, name)| {
-                                name_in_text(text, name).then_some((j, text.len()))
-                            })
-                            .collect();
-                        if matches.is_empty() {
-                            continue;
-                        }
-                        let physical = (pos - self.offset) / self.block_size + i as u64;
-                        if !self.candidate_blocks_are_free(src, &[physical]) {
-                            continue;
-                        }
-                        for (j, size) in matches.iter().copied() {
-                            if matches.len() != 1
-                                || names.iter().filter(|n| **n == names[j]).count() != 1
-                                || seen[j]
-                            {
-                                ambiguous[j] = true;
-                            } else if opts.size_ok(size as u64) {
-                                hits[j] = Some(block[..size].to_vec());
-                            }
-                            seen[j] = true;
-                        }
-                    }
-                    pos += n as u64;
-                }
-            }
-        }
-        for (i, path) in missing.into_iter().enumerate() {
-            if !opts.name_ok(crate::recover::file_name_of(&path)) {
-                continue;
-            }
-            let Some(data) = hits[i].take().filter(|_| !ambiguous[i]) else {
-                stats.record_skipped(path, 0);
-                continue;
-            };
-            let size = data.len() as u64;
-            if opts.dry_run {
-                stats.record_correlated(path, size, None);
-                continue;
-            }
-            // Existing exclusive publisher, with unknown times and explicit
-            // candidate method. No claim that stripping padding is exact.
-            let target = unique_path(out_dir, &path);
-            let parent = target
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("missing output directory"))?;
-            fs::create_dir_all(parent)?;
-            let mut out = HashingWriter::new(tempfile::NamedTempFile::new_in(parent)?);
-            out.write_all(&data)?;
-            let (path, digest) =
-                crate::recover::publish_file(out, size, out_dir, &target, (None, None))?;
-            stats.record_correlated(path, size, Some(digest));
-        }
-        Ok(())
     }
 
     /// Pick the inode bytes to recover from: the live inode if it still has a
@@ -1215,48 +1124,6 @@ impl Volume {
     }
 }
 
-/// Conservative block-local candidate classifier. Embedded NUL separators
-/// are allowed but only trailing NUL padding is stripped; the length is inferred.
-fn padded_text(block: &[u8]) -> Option<&[u8]> {
-    let size = block.iter().rposition(|b| *b != 0)? + 1;
-    if size < 10 || block.len() - size < 16 {
-        return None;
-    }
-    let data = &block[..size];
-    if data
-        .iter()
-        .any(|b| !matches!(*b, 0 | 9 | 10 | 13 | 32..=126))
-        || data.iter().filter(|&&b| b == 0).count() > size / 16
-    {
-        return None;
-    }
-    Some(data)
-}
-
-fn name_in_text(data: &[u8], name: &[u8]) -> bool {
-    if name.len() < 5
-        || name.len() > 128
-        || !name.ends_with(b".txt")
-        || !name
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
-        || data.len() < 2 * name.len()
-    {
-        return false;
-    }
-    let token = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
-    let mut positions = data
-        .windows(name.len())
-        .enumerate()
-        .filter(|&(i, w)| {
-            w == name
-                && (i == 0 || !token(data[i - 1]))
-                && (i + name.len() == data.len() || !token(data[i + name.len()]))
-        })
-        .map(|(i, _)| i);
-    positions.next().is_some_and(|first| first < 256) && positions.next().is_some()
-}
-
 struct BlockMap {
     physical: Vec<u64>,
     entirely_unwritten: bool,
@@ -1425,24 +1292,6 @@ fn unique_path(out_dir: &Path, rel: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn text_correlation_is_only_a_padded_repeated_name_candidate() {
-        let candidate = |block: &[u8], name: &[u8]| {
-            super::padded_text(block)
-                .filter(|text| super::name_in_text(text, name))
-                .map(|text| text.len())
-        };
-        let data = b"Report orchid.txt\nNotes on orchids.\nEnd orchid.txt\n";
-        let mut block = vec![0; 1024];
-        block[..data.len()].copy_from_slice(data);
-        assert_eq!(candidate(&block, b"orchid.txt"), Some(data.len()));
-        assert_eq!(candidate(&block, b"other.txt"), None);
-        assert_eq!(candidate(&block, b"hid.txt"), None);
-        assert_eq!(candidate(&block[..data.len()], b"orchid.txt"), None);
-        block[0] = 0xff;
-        assert_eq!(candidate(&block, b"orchid.txt"), None);
-    }
-
     use super::*;
 
     fn be_u32(v: &mut Vec<u8>, n: u32) {

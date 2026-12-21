@@ -91,3 +91,26 @@ duplicate/allocated/erased refusal. Source hashes unchanged. Original strict
 metadata-only recovery and overwritten-block gate remain negative; no
 unconditional recovery or physical-media claim. The Xel integration pins the
 exact implementation commit; this status-only descendant does not alter it.
+
+## Candidate follow-up on content correlation
+
+The standalone `xel/ext4-correlation-qualification` branch requires a known
+original relative path, byte length, and SHA-256 for missing-map text exports.
+Repeated filename mentions remain a search filter. When the path lacks an
+independent reference, the tool reports a skip and does not scan for that file.
+Duplicate exact free-block matches and allocated blocks are also skipped.
+The report stays `unverified` and `content-correlated` because the scan cannot
+establish deletion history or the original extent. Ordinary metadata recovery
+still works independently.
+
+The local comparison used ten separately formatted ext4 fixtures with 1 KiB
+and 4 KiB blocks. The earlier scanner accepted unrelated filename mentions and
+same-length altered content, appended stale bytes after EOF, and discarded
+original trailing zero bytes. The follow-up returned five exact matches and
+skipped five negative cases. Every source hash stayed unchanged. On the 192 MiB
+sparse fixture, bytes read through the broker fell from 188,935,168 to 29,617,152
+and read requests fell from 253 to 102. Both runs returned the same exact file.
+This comparison measures one sparse layout. The 512 MiB search ceiling and
+single-block text scope remain in place.
+
+[Reproduction commands](tests/xel/README.md#independent-content-correlation-benchmark)
