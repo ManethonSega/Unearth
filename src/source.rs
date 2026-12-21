@@ -13,6 +13,8 @@ use anyhow::{bail, Context, Result};
 /// A read-only handle to a block device or disk image.
 pub struct Source {
     file: File,
+    #[cfg(target_os = "linux")]
+    broker: Option<std::sync::Mutex<()>>,
     /// Total readable size in bytes.
     pub size: u64,
 }
@@ -63,7 +65,32 @@ impl Source {
             );
         }
 
-        Ok(Source { file, size })
+        Ok(Source {
+            file,
+            size,
+            #[cfg(target_os = "linux")]
+            broker: None,
+        })
+    }
+
+    /// Adopt a duplicate of the dedicated Linux socket provided as stdin.
+    /// No raw descriptor ownership or unsafe code; the image stays in the supervisor.
+    #[cfg(target_os = "linux")]
+    pub fn from_broker(size: u64) -> Result<Self> {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::FileTypeExt;
+        if !(512..=4 * 1024u64.pow(4)).contains(&size) || size % 512 != 0 {
+            bail!("invalid broker size");
+        }
+        let file = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+        if !file.metadata()?.file_type().is_socket() {
+            bail!("broker stdin must be a socket");
+        }
+        Ok(Source {
+            file,
+            size,
+            broker: Some(std::sync::Mutex::new(())),
+        })
     }
 
     /// Read up to `buf.len()` bytes starting at absolute `offset`.
@@ -72,6 +99,30 @@ impl Source {
     /// of the device. Uses positioned reads so it does not disturb (or depend
     /// on) the file's seek cursor.
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        #[cfg(target_os = "linux")]
+        if let Some(lock) = &self.broker {
+            use std::io::Read;
+            let _guard = lock
+                .lock()
+                .map_err(|_| anyhow::anyhow!("broker lock poisoned"))?;
+            let n = usize::try_from(self.size.saturating_sub(offset))
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            let mut socket = &self.file;
+            for (i, chunk) in buf[..n].chunks_mut(1024 * 1024).enumerate() {
+                let at = offset + i as u64 * 1024 * 1024;
+                socket
+                    .write_all(&at.to_ne_bytes())
+                    .context("broker offset")?;
+                socket
+                    .write_all(&(chunk.len() as u64).to_ne_bytes())
+                    .context("broker length")?;
+                socket
+                    .read_exact(chunk)
+                    .context("broker response truncated")?;
+            }
+            return Ok(n);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;

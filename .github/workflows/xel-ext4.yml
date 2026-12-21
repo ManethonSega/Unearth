@@ -1,7 +1,7 @@
 name: Xel ext4 qualification
 on:
   push:
-    branches: [main, xel/ext4-recovery-0.4.1]
+    branches: [main, xel/ext4-recovery-0.4.1, xel/missing-map-broker]
     paths:
       - .github/workflows/xel-ext4.yml
       - Cargo.lock
@@ -10,6 +10,8 @@ on:
       - src/ext4.rs
       - src/ext4/**
       - src/main.rs
+      - src/source.rs
+      - src/cli.rs
       - src/mcp.rs
       - src/recover.rs
       - tests/ext4_test.rs
@@ -46,6 +48,7 @@ jobs:
             | tee evidence/original.jsonl || result=$?
           if [ "$result" != 0 ] && [ "$result" != 2 ]; then exit "$result"; fi
           python3 tests/xel/check_benchmark_report.py evidence/original.jsonl
+          python3 tests/xel/qualify_missing_map.py target/release/unearth "$RUNNER_TEMP/dfr-01-ext.dd.bz2" | tee evidence/missing-map.jsonl
       - name: Verify the kernel ext4 journal fixture and recovery outcomes
         if: ${{ !cancelled() }}
         run: |

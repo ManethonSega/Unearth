@@ -41,3 +41,28 @@ from Xel USB Importer.
 - An ext4 journal name depends on surviving, valid metadata for the file and a reachable directory. Verify exported content against a known original hash or another independent reference when available. An overwritten free block can still produce an unverified export.
 - Automatic resume requires an unchanged, identifiable regular-file source and a version 2 checkpoint. Legacy checkpoints and raw-device reads require a fresh run. Raw-device imaging can still record progress.
 - Qualification covered disposable and benchmark images. Physical USB qualification and Xel USB Importer integration remain outside this result.
+
+
+## Candidate: missing-map text correlation and large saved-image byte broker
+
+The original NIST DFR-01 ext4 image has retained directory slack for Botein.txt,
+but the inode and only descriptor-referenced journal copy have zero size and no
+historical extent map. Filename and length cannot be established from metadata.
+The option `undelete --correlate-missing-text` is separate from ordinary
+metadata undelete: on a clean non-bigalloc ext4 volume <=512 MiB, with up to 16
+missing-map names, inspect free single blocks. Require a unique repeated exact
+basename in printable padded text; do not select ambiguous blocks, allocated
+blocks or multiple matching names. Export at most the inferred nonzero prefix,
+through the existing no-clobber publisher. `status=unverified`,
+`recovered=false`, `method=content-correlated` distinguish the candidate.
+Name, original length, deletion and original integrity are not established.
+Inputs, names, expected hashes and offsets for NIST are only in independent tests,
+not product code. Ordinary metadata recovery and the original benchmark gate
+do not change. Only the explicit option enables correlation.
+
+The internal Linux-only `undelete broker --offset 0 --broker-size SIZE` uses a
+dedicated supervised socket on stdin, duplicated through safe Rust APIs, with
+relative bounded <=1 MiB requests. No path or original disk FD is received by
+the parser, no new dependency, no unsafe Rust. Caller must enforce authorization,
+verified read-channel range, resource limits and isolation; the option does not
+itself confer authority. This is a candidate branch, not main or a release.

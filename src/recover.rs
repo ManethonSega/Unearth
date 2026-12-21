@@ -172,6 +172,8 @@ pub struct RecoveredFile {
     pub recovered: bool,
     /// Whether the entry is a candidate with unknown original content.
     pub unverified: bool,
+    /// Whether a candidate came from metadata or explicit content correlation.
+    pub method: &'static str,
     /// SHA-256 of the bytes written, when available.
     pub sha256: Option<[u8; 32]>,
 }
@@ -211,6 +213,7 @@ impl RecoverStats {
             size,
             recovered: true,
             unverified: false,
+            method: "metadata",
             sha256,
         });
     }
@@ -223,8 +226,15 @@ impl RecoverStats {
             size,
             recovered: false,
             unverified: true,
+            method: "metadata",
             sha256,
         });
+    }
+
+    /// Explicit unverified correlation, not an inode or original-length match.
+    pub fn record_correlated(&mut self, path: PathBuf, size: u64, sha256: Option<[u8; 32]>) {
+        self.record_unverified(path, size, sha256);
+        self.files.last_mut().expect("recorded candidate").method = "content-correlated";
     }
 
     /// Record a deleted entry that could not be recovered.
@@ -235,6 +245,7 @@ impl RecoverStats {
             size,
             recovered: false,
             unverified: false,
+            method: "metadata",
             sha256: None,
         });
     }

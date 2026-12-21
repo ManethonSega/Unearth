@@ -999,6 +999,16 @@ fn scan(args: ScanArgs) -> Result<()> {
 
 fn undelete(args: UndeleteArgs) -> Result<()> {
     let started = std::time::Instant::now();
+    #[cfg(target_os = "linux")]
+    let source = if let Some(size) = args.broker_size {
+        if args.offset != Some(0) || args.source != std::path::Path::new("broker") {
+            anyhow::bail!("broker undelete requires fixed source token and offset zero");
+        }
+        Source::from_broker(size)?
+    } else {
+        Source::open(&args.source)?
+    };
+    #[cfg(not(target_os = "linux"))]
     let source = Source::open(&args.source)?;
     check_sidecars(&source, &[args.report.as_deref(), args.summary.as_deref()])?;
     eprintln!(
@@ -1054,7 +1064,12 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
             vol.offset(),
             out.display()
         );
-        let stats = vol.recover_deleted(&source, &out, &opts)?;
+        let stats = match vol {
+            recover::Volume::Ext(v) if args.correlate_missing_text => {
+                v.recover_deleted_correlated(&source, &out, &opts)?
+            }
+            _ => vol.recover_deleted(&source, &out, &opts)?,
+        };
         total_recovered += stats.recovered;
         total_bytes += stats.bytes_recovered;
         total_skipped += stats.skipped;
@@ -1073,6 +1088,7 @@ fn undelete(args: UndeleteArgs) -> Result<()> {
                 path: f.path.to_string_lossy().into_owned(),
                 size: f.size,
                 status: f.status(),
+                method: f.method,
                 sha,
             });
         }
@@ -1615,6 +1631,7 @@ struct UndeleteReportRow {
     path: String,
     size: u64,
     status: &'static str,
+    method: &'static str,
     sha: String,
 }
 
@@ -1630,7 +1647,7 @@ fn write_report(source: &Source, path: &std::path::Path, rows: &[UndeleteReportR
         for (i, row) in rows.iter().enumerate() {
             let comma = if i + 1 < rows.len() { "," } else { "" };
             out.push_str(&format!(
-                "  {{\"filesystem\": \"{}\", \"volume_offset\": {}, \"path\": \"{}\", \"size\": {}, \"recovered\": {}, \"sha256\": \"{}\", \"status\": \"{}\"}}{}\n",
+                "  {{\"filesystem\": \"{}\", \"volume_offset\": {}, \"path\": \"{}\", \"size\": {}, \"recovered\": {}, \"sha256\": \"{}\", \"status\": \"{}\", \"method\": \"{}\"}}{}\n",
                 json_escape(&row.filesystem),
                 row.offset,
                 json_escape(&row.path),
@@ -1638,22 +1655,24 @@ fn write_report(source: &Source, path: &std::path::Path, rows: &[UndeleteReportR
                 row.status == "recovered",
                 row.sha,
                 row.status,
+                row.method,
                 comma
             ));
         }
         out.push_str("]\n");
     } else {
-        out.push_str("filesystem,volume_offset,path,size,recovered,sha256,status\n");
+        out.push_str("filesystem,volume_offset,path,size,recovered,sha256,status,method\n");
         for row in rows {
             out.push_str(&format!(
-                "{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{}\n",
                 row.filesystem,
                 row.offset,
                 csv_escape(&row.path),
                 row.size,
                 row.status == "recovered",
                 row.sha,
-                row.status
+                row.status,
+                row.method
             ));
         }
     }
