@@ -84,6 +84,11 @@ def make_fixture(base):
     pre_inode = read_at(image, inode_block * BLOCK_SIZE + inode_offset, 128)
     assert struct.unpack_from("<H", pre_inode, 0x1A)[0] == 1
     assert struct.unpack_from("<I", pre_inode, 4)[0] == len(payload)
+    root_block, = file_blocks(image, "/")
+    offline_deleted = base / "offline-deleted.dd"
+    shutil.copyfile(image, offline_deleted)
+    debugfs(offline_deleted, f"rm /{FILENAME}", write=True)
+    assert FILENAME not in debugfs(offline_deleted, "ls -l /")
 
     mount_operation(image, mountpoint, lambda: cmd([
         "sudo", "-n", "rm", "--", str(mountpoint / FILENAME),
@@ -97,15 +102,33 @@ def make_fixture(base):
     for physical in data_blocks:
         assert "not in use" in debugfs(image, f"testb {physical}")
 
+    assert file_blocks(image, "/") == [root_block]
+    directory_offset = root_block * BLOCK_SIZE
+    kernel_directory = read_at(image, directory_offset, BLOCK_SIZE)
+    offline_directory = read_at(offline_deleted, directory_offset, BLOCK_SIZE)
+    assert FILENAME.encode() not in kernel_directory
+    stale_name = offline_directory.index(FILENAME.encode())
+    assert struct.unpack_from("<I", offline_directory, stale_name - 8)[0] == inode_number
+
     journal_path = base / "kernel-journal.bin"
     debugfs(image, f"dump <8> {journal_path}")
     journal = verify_journal(journal_path.read_bytes(), inode_block, inode_offset, pre_inode)
     print("JOURNAL_FIXTURE " + json.dumps({
         **journal, "inode": inode_number, "inode_table_block": inode_block,
         "data_blocks": data_blocks, "original_sha256": digest(payload),
-        "live_extent_entries": 0,
+        "live_extent_entries": 0, "kernel_kept_name": False,
+        "retained_name_control_directory_block": root_block,
     }, sort_keys=True), flush=True)
-    return image, payload, data_blocks
+    # Build a paired control that models a filesystem that retains the name in
+    # directory slack. Only the directory block comes from the offline deletion.
+    # The deleted inode, surviving journal and allocation state are kernel-made.
+    retained_name = base / "retained-name.dd"
+    shutil.copyfile(image, retained_name)
+    with retained_name.open("r+b") as output:
+        output.seek(directory_offset)
+        output.write(offline_directory)
+    assert FILENAME not in debugfs(retained_name, "ls -l /")
+    return image, retained_name, payload, data_blocks
 
 
 def crc32c(data, crc=0xFFFFFFFF):
@@ -175,6 +198,9 @@ def assert_result(result, comparison, status):
     assert result.get("returncode") == 0 and result["source_unchanged"]
     assert result["comparisons"] == {FILENAME: comparison}
     assert not result["unexpected_paths"]
+    if status is None:
+        assert not result["native_report"]
+        return
     report, = result["native_report"]
     assert report["path"] == FILENAME and report["recovered"] is False
     assert report["status"] == status
@@ -186,7 +212,7 @@ def main(binary):
     with tempfile.TemporaryDirectory(prefix="unearth-journal-") as directory:
         base = Path(directory)
         base.chmod(0o755)
-        image, payload, data_blocks = make_fixture(base)
+        kernel_image, image, payload, data_blocks = make_fixture(base)
         changed = base / "overwritten.dd"
         allocated = base / "allocated.dd"
         no_journal = base / "no-journal.dd"
@@ -205,7 +231,8 @@ def main(binary):
 
         truth = {FILENAME: digest(payload)}
         for path, case, comparison, status in (
-            (image, "committed historical extent", "exact", "unverified"),
+            (kernel_image, "kernel deletion wiped directory entry", "absent", None),
+            (image, "retained directory entry and committed historical extent", "exact", "unverified"),
             (changed, "overwritten free extent", "different", "unverified"),
             (allocated, "currently allocated extent", "absent", "skipped"),
             (no_journal, "journal removed from test copy", "absent", "skipped"),

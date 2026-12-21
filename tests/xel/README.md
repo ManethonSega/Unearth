@@ -9,19 +9,37 @@ Install the Rust toolchain, Python 3.11 or newer, e2fsprogs, curl and Docker. Ru
 ```sh
 set -eu
 cargo test --locked --lib ext4::tests
+cargo test --locked --test ext4_test
 cargo build --release --locked --bin unearth
 fixture_dir=$(mktemp -d)
-trap 'rm -f -- "$fixture_dir/dfr-01-ext.dd.bz2"; rmdir -- "$fixture_dir"' EXIT
+trap 'rm -f -- "$fixture_dir/dfr-01-ext.dd.bz2" "$fixture_dir/original.jsonl"; rmdir -- "$fixture_dir"' EXIT
 curl --fail --silent --show-error --location --max-time 60 --max-filesize 2277386 \
   --output "$fixture_dir/dfr-01-ext.dd.bz2" \
   https://cfreds-archive.nist.gov/dfr-images/dfr-01-ext.dd.bz2
 docker pull ubuntu:24.04
+result=0
 python3 tests/xel/qualify_unearth_candidate.py \
-  target/release/unearth "$fixture_dir/dfr-01-ext.dd.bz2"
+  target/release/unearth "$fixture_dir/dfr-01-ext.dd.bz2" > "$fixture_dir/original.jsonl" || result=$?
+if [ "$result" != 0 ] && [ "$result" != 2 ]; then exit "$result"; fi
+python3 tests/xel/check_benchmark_report.py "$fixture_dir/original.jsonl"
 ```
 
 ## Interpret the results
 
-The original 0.4.1 benchmark returns 2 because both benchmark gates fail. `gone.txt` matches the original in the modern fixture, `b.txt` is missed, and `gone.txt` is incorrectly reported as recovered after its original bytes are overwritten. There is no `Botein.txt` output from the NIST fixture. The script checks exact output hashes, unexpected paths and input hashes before and after each run. See the [baseline evidence](https://github.com/ManethonSega/Xel-USB-Importer/actions/runs/50819705461).
+In the fork's unmodified [0.4.1 baseline](https://github.com/ManethonSega/Unearth/actions/runs/50822936333), both benchmark gates failed. The modern fixture returned an exact `gone.txt` and missed `b.txt`. The overwritten fixture returned different bytes for `gone.txt` and reported them as recovered. The public NIST image yielded no `Botein.txt` output.
 
-The [experimental parser patch](https://github.com/ManethonSega/Xel-USB-Importer/blob/cbdc529f2e01ecbfdadee3821379f600d929bcac/tests/unearth_ext4_alignment.patch) fixes the directory-record alignment and empty extent-root checks. It recovered both generated files, found the NIST filename without a usable retained extent map, and still misclassified the overwritten payload. Keep the NIST result visible for comparison. Add a separate positive fixture with independently verified journal history, plus negative cases for inode reuse and reallocated blocks. Confirm original bytes against independent ground truth and distinguish unverified candidates in reports. See the [patched evidence](https://github.com/ManethonSega/Xel-USB-Importer/actions/runs/50820286260).
+The historical score still returns 2 when the NIST sample lacks a usable map or the overwritten candidate is exported. The reporting check independently checks the exact candidate bytes, report status, output hashes, unexpected paths and before/after hashes of every input.
+
+An exported ext4 candidate has `status: "unverified"` and `recovered: false`. Its digest identifies the exported bytes. Original integrity requires an independent reference. The ext4 backend skips candidates whose mapped blocks are allocated, outside the volume, or lack usable allocation information.
+
+## Kernel journal fixture
+
+On a disposable Linux runner with passwordless sudo and loop mounting available, run:
+
+```sh
+python3 tests/xel/qualify_journal_recovery.py target/release/unearth
+```
+
+The fixture creates a regular ext4 image, mounts only that image to create and delete a file, and unmounts it before scanning. The verifier checks the emptied live extent root and independently validates a matching pre-deletion inode in a JBD2 transaction using descriptor, payload and commit CRC32C. The kernel used by this test wipes the deleted directory entry, so the resulting image exercises the current filename-discovery limit.
+
+The retained-name control keeps the kernel-generated inode, journal and block allocation state. It replaces only the live root directory block with the corresponding directory block from an offline deletion of the pre-deletion image. This supplies a known stale directory entry and allows the test to verify extraction through the actual journal. Further copies exercise overwritten free blocks, a currently allocated block and a missing journal header. Unearth scans each copy read-only with no network.

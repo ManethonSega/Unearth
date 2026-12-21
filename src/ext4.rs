@@ -831,7 +831,9 @@ impl Volume {
                 };
                 if bitmap_block == 0
                     || self.initialized_block_bitmaps.get(new_group) != Some(&true)
-                    || self.read_block_into(src, bitmap_block, &mut bitmap).is_err()
+                    || self
+                        .read_block_into(src, bitmap_block, &mut bitmap)
+                        .is_err()
                     || bitmap.len() != self.block_size as usize
                 {
                     return false;
