@@ -190,7 +190,6 @@ def verify_journal(raw, inode_block, inode_offset, pre_inode, dir_block, inode_n
                 "block": block_number, "flags": flags, "valid": crc32c(
                     data, crc32c(struct.pack(">I", sequence), seed)
                 ) == checksum,
-                "uuid_matches_header": bool(flags & 2) or raw[0x30:0x40] == descriptor[position + 16:position + 32],
             })
             inode = data[inode_offset:inode_offset + len(pre_inode)]
             # Compare the live pre-deletion identity and extent root without
@@ -219,6 +218,7 @@ def verify_journal(raw, inode_block, inode_offset, pre_inode, dir_block, inode_n
             if header == (JBD2_MAGIC, 2, sequence):
                 checksum = struct.unpack_from(">I", commit, 16)[0]
                 assert crc32c(commit[:16] + bytes(4) + commit[20:], seed) == checksum
+                assert all(tag["valid"] for tag in tags)
                 if found_identity:
                     identity_records.add(sequence)
                 if found_inode:

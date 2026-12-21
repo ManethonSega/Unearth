@@ -53,7 +53,6 @@ struct Journal<'a> {
     blocks: Vec<u64>,
     first: usize,
     end: usize,
-    uuid: [u8; 16],
     seed: u32,
     is_64bit: bool,
 }
@@ -98,16 +97,13 @@ impl<'a> Journal<'a> {
         {
             return Ok(None);
         }
-        let mut uuid = [0; 16];
-        uuid.copy_from_slice(&header[0x30..0x40]);
         Ok(Some(Self {
             volume,
             source,
             blocks,
             first,
             end,
-            uuid,
-            seed: crc32c(u32::MAX, &uuid),
+            seed: crc32c(u32::MAX, &header[0x30..0x40]),
             is_64bit: features & JBD2_INCOMPAT_64BIT != 0,
         }))
     }
@@ -165,7 +161,10 @@ impl<'a> Journal<'a> {
                         let checksum = be32(&block, position + 12);
                         position += 16;
                         if flags & JBD2_FLAG_SAME_UUID == 0 {
-                            if position + 16 > end || block[position..position + 16] != self.uuid {
+                            // Linux replay skips the optional UUID bytes. The
+                            // descriptor CRC covers them, while the tag CRC
+                            // uses the UUID from the journal superblock.
+                            if position + 16 > end {
                                 return Ok(None);
                             }
                             position += 16;
@@ -278,21 +277,14 @@ pub(super) fn find(
     directories: &DirectoryBlocks,
     known_names: &BTreeMap<u32, PathBuf>,
 ) -> Result<Vec<Candidate>> {
-    eprintln!("journal-debug: directory leaves {}", directories.0.len());
     if directories.0.is_empty() {
         return Ok(Vec::new());
     }
     let Some(journal) = Journal::open(volume, source)? else {
-        eprintln!("journal-debug: journal header rejected");
         return Ok(Vec::new());
     };
     let mut names = BTreeMap::<u32, Option<HistoricalName>>::new();
     journal.scan(|transaction| {
-        eprintln!(
-            "journal-debug: committed transaction {} ({} tags)",
-            transaction.sequence,
-            transaction.tags.len()
-        );
         for (ino, candidate) in names_in_transaction(&journal, transaction, directories)? {
             if known_names.contains_key(&ino) {
                 continue;
@@ -400,10 +392,6 @@ fn names_in_transaction(
         .filter_map(|block| directories.0.get(block).map(|directory| (block, directory)))
         .filter(|(block, _)| !transaction.revoked.contains(*block))
         .collect();
-    eprintln!(
-        "journal-debug: matching directory blocks {}",
-        directories_in_transaction.len()
-    );
     if directories_in_transaction.is_empty() || !journal.valid_payloads(transaction)? {
         return Ok(Vec::new());
     }
@@ -416,11 +404,9 @@ fn names_in_transaction(
         let Some(entries) =
             directory_leaf(&data, directory.checksum_seed).and_then(regular_entries)
         else {
-            eprintln!("journal-debug: historical directory leaf rejected");
             continue;
         };
         for (ino, name) in entries {
-            eprintln!("journal-debug: checking inode {ino}");
             if let Some(generation) = matching_generation(journal, transaction, sequence_seed, ino)?
             {
                 names.push((
