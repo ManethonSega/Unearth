@@ -9,7 +9,6 @@ reference. The fork has no published GitHub release. This work remains isolated
 from Xel USB Importer.
 
 - [Upstream 0.4.1 baseline](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686)
-- [Repair branch](https://github.com/ManethonSega/Unearth/tree/xel/ext4-recovery-0.4.1)
 - [Qualified commit `3d231b3055cf9c1966da67339dbf91ff9aac27e8`](https://github.com/ManethonSega/Unearth/commit/3d231b3055cf9c1966da67339dbf91ff9aac27e8)
 - [Changes from 0.4.1](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...3d231b3055cf9c1966da67339dbf91ff9aac27e8)
 - [Installation from main](README.md#install-the-unearth-fork)
@@ -30,7 +29,7 @@ from Xel USB Importer.
 - [Full CI on main](https://github.com/ManethonSega/Unearth/actions/workflows/ci.yml?query=branch%3Amain)
 - [ext4 qualification on main](https://github.com/ManethonSega/Unearth/actions/workflows/xel-ext4.yml?query=branch%3Amain)
 
-## Original repair-branch qualification
+## Original repair qualification
 
 - **Full CI.** 554 tests passed with zero failures or ignored tests. Formatting, Clippy and the memory profiling example check passed. [GitHub Actions run](https://github.com/ManethonSega/Unearth/actions/runs/50851957402)
 - **Kernel ext4 journal fixtures.** All nine cases passed and every input image hash stayed unchanged. On the unmodified kernel-created fixture, the live directory entry had been wiped. Unearth exported `journal.txt` with its original name and all 8,192 bytes matched the known fixture payload. The controls covered retained and conflicting names, overwritten free blocks, allocated blocks, a missing journal, a missing commit, a corrupted journal directory block and an inode-generation mismatch. [Qualification run](https://github.com/ManethonSega/Unearth/actions/runs/50851957425)

@@ -6,6 +6,15 @@ form drive the version bump and changelog, and merging the release PR does the
 rest. The tag drives everything downstream, so **the crate version and the tag
 always stay in lockstep** (`0.5.0` ↔ `v0.5.0`) — release-please guarantees this.
 
+## Enable automated releases on a fork
+
+Install a release bot GitHub App on the fork with repository contents, issues,
+and pull requests set to read and write. Set `RELEASE_BOT_CLIENT_ID` as an
+Actions variable and store the private key in the `RELEASE_BOT_PRIVATE_KEY`
+Actions secret. When either value is missing, the workflow reports the missing
+configuration and skips automation. The manual tag path can still build GitHub
+Release assets for the fork.
+
 ## How a release happens
 
 1. **Land work on `main` with Conventional Commit messages.** The commits
@@ -60,15 +69,9 @@ in sync.
 
 ## Known gotchas
 
-- **CI does not run on the release PR.** release-please opens its PR with the
-  default `GITHUB_TOKEN`, and GitHub suppresses workflow runs for events that
-  token creates. The PR only touches versions and the changelog, so this is
-  acceptable; if you want CI on it, give the action a personal access token via
-  the workflow's `token` input.
-- **The tag push doesn't fire `release.yml` by itself** for the same reason —
-  that's why `release-please.yml` explicitly dispatches it
-  (`workflow_dispatch` is exempt from the suppression). If binaries are ever
-  missing after a release, re-run: `gh workflow run release.yml --ref vX.Y.Z`.
+- **Release PRs and tags use the release bot token.** The app's PRs can run CI,
+  and its tag pushes trigger `release.yml`. If binaries are missing from a
+  release, dispatch the build with `gh workflow run release.yml --ref vX.Y.Z`.
 - **Runner retirement.** The v0.4.0 release stalled because the Intel macOS job
   targeted the retired `macos-13` runner; it now cross-compiles
   `x86_64-apple-darwin` on `macos-latest`. If a matrix job sits **queued**
