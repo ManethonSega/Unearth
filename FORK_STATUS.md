@@ -77,6 +77,8 @@ under the safe default. Its positive gate requires byte exports from the
 metadata-only cases and remains unmet. The independent reference-backed
 NIST test and explicit journal exports are checked separately.
 
+The [hosted ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/50894134462) passed 11 journal cases, 10 generated correlation cases, and the NIST reference-backed and negative controls. The tested implementation was unchanged by the benchmark caller update. [Full CI](https://github.com/ManethonSega/Unearth/actions/runs/50894510741) then passed 555 tests with zero failures or ignored tests. The Rust 1.89 all-target check passed locally.
+
 ## Earlier correlation and byte broker qualification
 
 The original NIST DFR-01 ext4 image has retained directory slack for Botein.txt,
