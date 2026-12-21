@@ -112,7 +112,9 @@ def make_fixture(base):
 
     journal_path = base / "kernel-journal.bin"
     debugfs(image, f"dump <8> {journal_path}")
-    journal = verify_journal(journal_path.read_bytes(), inode_block, inode_offset, pre_inode)
+    journal = verify_journal(
+        journal_path.read_bytes(), inode_block, inode_offset, pre_inode, root_block, inode_number
+    )
     print("JOURNAL_FIXTURE " + json.dumps({
         **journal, "inode": inode_number, "inode_table_block": inode_block,
         "data_blocks": data_blocks, "original_sha256": digest(payload),
@@ -128,7 +130,7 @@ def make_fixture(base):
         output.seek(directory_offset)
         output.write(offline_directory)
     assert FILENAME not in debugfs(retained_name, "ls -l /")
-    return image, retained_name, payload, data_blocks
+    return image, retained_name, payload, data_blocks, inode_number, journal
 
 
 def crc32c(data, crc=0xFFFFFFFF):
@@ -140,9 +142,8 @@ def crc32c(data, crc=0xFFFFFFFF):
     return crc
 
 
-def verify_journal(raw, inode_block, inode_offset, pre_inode):
-    # Verify a retained pre-deletion inode copy from the tagged payload of a
-    # kernel transaction. This verifier covers the fixture's linear v3 journal.
+def verify_journal(raw, inode_block, inode_offset, pre_inode, dir_block, inode_number):
+    # This independent verifier covers the fixture's linear v3 journal.
     assert struct.unpack_from(">II", raw) == (JBD2_MAGIC, 4)
     size, length, first = struct.unpack_from(">III", raw, 0x0C)
     features = struct.unpack_from(">I", raw, 0x28)[0]
@@ -152,6 +153,9 @@ def verify_journal(raw, inode_block, inode_offset, pre_inode):
     def block(index):
         return raw[index * size:(index + 1) * size]
 
+    directory_records = {}
+    identity_records = set()
+    extent_records = []
     for index in range(first, length):
         descriptor = block(index)
         magic, kind, sequence = struct.unpack_from(">III", descriptor)
@@ -161,6 +165,8 @@ def verify_journal(raw, inode_block, inode_offset, pre_inode):
         assert crc32c(descriptor[:-4] + bytes(4), seed) == descriptor_crc
         position = 12
         data_index = index + 1
+        matching_directory = None
+        found_identity = False
         found_inode = False
         while position + 16 <= size - 4 and data_index < length:
             low, flags, high, checksum = struct.unpack_from(">IIII", descriptor, position)
@@ -170,16 +176,21 @@ def verify_journal(raw, inode_block, inode_offset, pre_inode):
             # Compare the live pre-deletion identity and extent root without
             # depending on mutable access timestamps or inode checksums.
             if (block_number == inode_block and not flags & 0x05
-                    and inode[0:8] == pre_inode[0:8]
+                    and inode[0:2] == pre_inode[0:2]
+                    and inode[0x14:0x18] == bytes(4)
                     and inode[0x1A:0x1C] == pre_inode[0x1A:0x1C]
-                    and inode[0x28:0x68] == pre_inode[0x28:0x68]):
+                    and inode[0x64:0x68] == pre_inode[0x64:0x68]):
                 assert crc32c(data, crc32c(struct.pack(">I", sequence), seed)) == checksum
-                found_inode = True
+                found_identity = True
+                found_inode = inode[4:8] == pre_inode[4:8] and inode[0x28:0x64] == pre_inode[0x28:0x64]
+            if block_number == dir_block and not flags & 0x05 and has_name(data, inode_number):
+                assert crc32c(data, crc32c(struct.pack(">I", sequence), seed)) == checksum
+                matching_directory = data_index
             position += 16 + (0 if flags & 2 else 16)
             data_index += 1
             if flags & 8:
                 break
-        if not found_inode:
+        if not found_identity and matching_directory is None:
             continue
         for commit_index in range(data_index, length):
             commit = block(commit_index)
@@ -187,10 +198,39 @@ def verify_journal(raw, inode_block, inode_offset, pre_inode):
             if header == (JBD2_MAGIC, 2, sequence):
                 checksum = struct.unpack_from(">I", commit, 16)[0]
                 assert crc32c(commit[:16] + bytes(4) + commit[20:], seed) == checksum
-                return {"sequence": sequence, "descriptor": index, "commit": commit_index}
+                if found_identity:
+                    identity_records.add(sequence)
+                if found_inode:
+                    extent_records.append({"sequence": sequence, "descriptor": index, "commit": commit_index})
+                if matching_directory is not None:
+                    directory_records[sequence] = {
+                        "sequence": sequence, "descriptor": index,
+                        "directory_payload": matching_directory, "commit": commit_index,
+                    }
+                break
             if header[0] == JBD2_MAGIC and header[2] != sequence:
                 break
-    raise ValueError("No matching committed pre-deletion inode in the kernel journal")
+    matched = [record for seq, record in directory_records.items() if seq in identity_records]
+    if not matched or not extent_records:
+        raise ValueError(f"Missing committed history: {directory_records=}, {identity_records=}, {extent_records=}")
+    return {
+        "named_transactions": matched, "extent_transactions": extent_records,
+        "directory_commits": sorted({record["commit"] for record in directory_records.values()}),
+        "directory_payloads": sorted({record["directory_payload"] for record in directory_records.values()}),
+    }
+
+
+def has_name(block, inode_number):
+    position = 0
+    name = FILENAME.encode()
+    while position + 8 <= len(block):
+        inode, length, name_len, filetype = struct.unpack_from("<IHBB", block, position)
+        if length < 8 + name_len or position + length > len(block) or length % 4:
+            return False
+        if inode == inode_number and filetype == 1 and block[position + 8:position + 8 + name_len] == name:
+            return True
+        position += length
+    return False
 
 
 def assert_result(result, comparison, status):
@@ -212,30 +252,50 @@ def main(binary):
     with tempfile.TemporaryDirectory(prefix="unearth-journal-") as directory:
         base = Path(directory)
         base.chmod(0o755)
-        kernel_image, image, payload, data_blocks = make_fixture(base)
+        kernel_image, retained_name, payload, data_blocks, inode, journal = make_fixture(base)
         changed = base / "overwritten.dd"
         allocated = base / "allocated.dd"
         no_journal = base / "no-journal.dd"
-        for copy in (changed, allocated, no_journal):
-            shutil.copyfile(image, copy)
+        uncommitted = base / "uncommitted.dd"
+        corrupt_dir = base / "corrupt-dir.dd"
+        reused_inode = base / "reused-inode.dd"
+        for copy in (changed, allocated, no_journal, uncommitted, corrupt_dir, reused_inode):
+            shutil.copyfile(kernel_image, copy)
         with changed.open("r+b") as output:
             for block in data_blocks:
                 output.seek(block * BLOCK_SIZE)
                 output.write(b"X" * BLOCK_SIZE)
         debugfs(allocated, f"setb {data_blocks[0]}", write=True)
         assert "marked in use" in debugfs(allocated, f"testb {data_blocks[0]}")
-        journal_first = file_blocks(image, "<8>")[0]
+        journal_blocks = file_blocks(kernel_image, "<8>")
         with no_journal.open("r+b") as output:
-            output.seek(journal_first * BLOCK_SIZE)
+            output.seek(journal_blocks[0] * BLOCK_SIZE)
             output.write(bytes(BLOCK_SIZE))
+        with uncommitted.open("r+b") as output:
+            for commit in journal["directory_commits"]:
+                output.seek(journal_blocks[commit] * BLOCK_SIZE)
+                output.write(bytes(BLOCK_SIZE))
+        with corrupt_dir.open("r+b") as output:
+            for directory_payload in journal["directory_payloads"]:
+                output.seek(journal_blocks[directory_payload] * BLOCK_SIZE + 12)
+                byte = output.read(1)[0]
+                output.seek(-1, 1)
+                output.write(bytes([byte ^ 1]))
+        generation = int(re.search(r"Generation:\s+(\d+)", debugfs(kernel_image, f"stat <{inode}>"))[1])
+        different = (generation + 1) & 0xFFFFFFFF
+        debugfs(reused_inode, f"set_inode_field <{inode}> generation {different}", write=True)
+        assert re.search(rf"Generation:\s+{different}\b", debugfs(reused_inode, f"stat <{inode}>"))
 
         truth = {FILENAME: digest(payload)}
         for path, case, comparison, status in (
-            (kernel_image, "kernel deletion wiped directory entry", "absent", None),
-            (image, "retained directory entry and committed historical extent", "exact", "unverified"),
+            (kernel_image, "unmodified kernel deletion wiped directory entry", "exact", "unverified"),
+            (retained_name, "retained directory entry control", "exact", "unverified"),
             (changed, "overwritten free extent", "different", "unverified"),
             (allocated, "currently allocated extent", "absent", "skipped"),
-            (no_journal, "journal removed from test copy", "absent", "skipped"),
+            (no_journal, "journal removed from test copy", "absent", None),
+            (uncommitted, "directory transaction commit removed", "absent", None),
+            (corrupt_dir, "journaled directory payload corrupted", "absent", None),
+            (reused_inode, "live inode generation changed", "absent", None),
         ):
             path.chmod(0o444)
             assert_result(run_candidate(path, binary, case, truth), comparison, status)

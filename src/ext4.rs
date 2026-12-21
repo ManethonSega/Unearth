@@ -20,6 +20,9 @@
 //! with the extents intact. This backend scans the jbd2 journal, collects the
 //! journaled copies of inode-table blocks, and when a deleted file's live inode
 //! has no usable block map it uses a journaled inode from the same generation.
+//! A checksummed directory leaf in a committed transaction can supply a name
+//! erased from the live directory, when that transaction also retains the
+//! matching allocated inode identity.
 //!
 //! ## What this cannot do
 //!
@@ -40,11 +43,15 @@ use crate::hash;
 use crate::recover::{RecoverOptions, RecoverStats};
 use crate::source::Source;
 
+mod journal_names;
+
 const SUPERBLOCK_OFFSET: u64 = 1024;
 const EXT_MAGIC: u16 = 0xEF53;
 const INCOMPAT_FILETYPE: u32 = 0x0002;
 const INCOMPAT_64BIT: u32 = 0x0080;
+const INCOMPAT_CSUM_SEED: u32 = 0x2000;
 const RO_COMPAT_BIGALLOC: u32 = 0x0200;
+const RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
 const BG_BLOCK_UNINIT: u16 = 0x0002;
 
 // Feature-flag masks used to tell ext2 / ext3 / ext4 apart, mirroring how
@@ -89,6 +96,7 @@ pub struct Volume {
     inode_size: u64,
     inodes_per_group: u32,
     filetype_dirents: bool,
+    directory_checksum_seed: Option<u32>,
     total_blocks: u64,
     /// Inode number of the journal (`s_journal_inum`, usually 8).
     journal_inum: u32,
@@ -195,6 +203,18 @@ impl Volume {
         let feature_incompat = u32::from_le_bytes([sb[0x60], sb[0x61], sb[0x62], sb[0x63]]);
         let feature_ro_compat = u32::from_le_bytes([sb[0x64], sb[0x65], sb[0x66], sb[0x67]]);
         let version = classify_version(feature_compat, feature_incompat, feature_ro_compat);
+        let directory_checksum_seed = (version == "ext4"
+            && feature_compat & COMPAT_HAS_JOURNAL != 0
+            && feature_incompat & INCOMPAT_FILETYPE != 0
+            && feature_ro_compat & RO_COMPAT_METADATA_CSUM != 0
+            && sb[0x175] == 1)
+            .then(|| {
+                if feature_incompat & INCOMPAT_CSUM_SEED != 0 {
+                    u32::from_le_bytes([sb[0x270], sb[0x271], sb[0x272], sb[0x273]])
+                } else {
+                    journal_names::crc32c(u32::MAX, &sb[0x68..0x78])
+                }
+            });
         let is_64bit = feature_incompat & INCOMPAT_64BIT != 0;
         let desc_size = if is_64bit {
             let d = u16::from_le_bytes([sb[0xFE], sb[0xFF]]) as u64;
@@ -294,6 +314,7 @@ impl Volume {
             inode_size,
             inodes_per_group,
             filetype_dirents: feature_incompat & INCOMPAT_FILETYPE != 0,
+            directory_checksum_seed,
             total_blocks,
             journal_inum,
             inode_tables,
@@ -465,23 +486,31 @@ impl Volume {
         out_dir: &Path,
         opts: &RecoverOptions,
     ) -> Result<RecoverStats> {
-        let mut found: BTreeMap<u32, (PathBuf, u64)> = BTreeMap::new();
-        self.walk(src, &mut found)?;
+        let mut found = BTreeMap::new();
+        let mut directories = journal_names::DirectoryBlocks::default();
+        self.walk(src, &mut found, &mut directories)?;
 
         // Journaled copies of inode-table blocks let us recover files whose live
         // inode had its extent tree zeroed on deletion. Best effort: an empty
         // map just means we rely on the live inode.
-        let journal = self.build_journal_map(src).unwrap_or_default();
+        let journal = if found.is_empty() {
+            HashMap::new()
+        } else {
+            self.build_journal_map(src).unwrap_or_default()
+        };
+        let historical = journal_names::find(self, src, &directories, &found).unwrap_or_default();
+        let candidates = found
+            .into_iter()
+            .map(|(ino, path)| (path, self.choose_inode(src, &journal, ino)))
+            .chain(historical);
 
         let mut stats = RecoverStats::default();
         let volume_bytes = self.total_blocks.saturating_mul(self.block_size);
-        for (ino, (rel, _hint)) in found {
-            // Prefer the live inode if it still has a usable block map; else fall
-            // back to a journaled copy that does.
-            let inode = match self.choose_inode(src, &journal, ino) {
+        for (rel, inode) in candidates {
+            let inode = match inode {
                 Some(i) => i,
                 None => {
-                    // Record the size hint so it still shows up as skipped.
+                    // Report the name even when its extent map is missing.
                     stats.record_skipped(rel, 0);
                     continue;
                 }
@@ -551,17 +580,7 @@ impl Volume {
         ino: u32,
         generation: u32,
     ) -> Option<Vec<u8>> {
-        if ino == 0 {
-            return None;
-        }
-        let group = ((ino - 1) / self.inodes_per_group) as usize;
-        let index = ((ino - 1) % self.inodes_per_group) as u64;
-        let table = *self.inode_tables.get(group)?;
-        let byte = table
-            .saturating_mul(self.block_size)
-            .saturating_add(index.saturating_mul(self.inode_size));
-        let fs_block = byte / self.block_size;
-        let within = (byte % self.block_size) as usize;
+        let (fs_block, within) = self.inode_block(ino)?;
         let copies = journal.get(&fs_block)?;
         for copy in copies {
             if within + self.inode_size as usize <= copy.len() {
@@ -579,6 +598,30 @@ impl Volume {
         None
     }
 
+    fn inode_block(&self, ino: u32) -> Option<(u64, usize)> {
+        if ino == 0 || u64::from(ino) > self.inodes_count {
+            return None;
+        }
+        let group = ((ino - 1) / self.inodes_per_group) as usize;
+        let index = ((ino - 1) % self.inodes_per_group) as u64;
+        let table = *self.inode_tables.get(group)?;
+        let byte = table
+            .saturating_mul(self.block_size)
+            .saturating_add(index.saturating_mul(self.inode_size));
+        Some((byte / self.block_size, (byte % self.block_size) as usize))
+    }
+
+    fn journal_blocks(&self, src: &Source) -> Result<Vec<u64>> {
+        let Some(inode) = self.read_inode(src, self.journal_inum)? else {
+            return Ok(Vec::new());
+        };
+        let count = reg_size(&inode).div_ceil(self.block_size);
+        if count == 0 || count > MAX_JOURNAL_BLOCKS || !inode_has_blockmap(&inode) {
+            return Ok(Vec::new());
+        }
+        self.map_blocks(src, &inode, count)
+    }
+
     /// Block ranges (start, count) covering every group's inode table.
     fn inode_table_ranges(&self) -> Vec<(u64, u64)> {
         let blocks_per_table =
@@ -594,17 +637,7 @@ impl Volume {
     fn build_journal_map(&self, src: &Source) -> Result<HashMap<u64, Vec<Vec<u8>>>> {
         let mut map: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
 
-        // The journal is itself a file; its live inode must be readable.
-        let jinode = match self.read_inode(src, self.journal_inum)? {
-            Some(i) if inode_has_blockmap(&i) => i,
-            _ => return Ok(map),
-        };
-        let jsize = reg_size(&jinode);
-        if jsize == 0 {
-            return Ok(map);
-        }
-        let n_blocks = jsize.div_ceil(self.block_size);
-        let jblocks = self.map_blocks(src, &jinode, n_blocks)?;
+        let jblocks = self.journal_blocks(src)?;
         if jblocks.is_empty() {
             return Ok(map);
         }
@@ -617,7 +650,7 @@ impl Volume {
         let feature_incompat = be32(&sb, 0x28);
         let csum_v3 = feature_incompat & JBD2_INCOMPAT_CSUM_V3 != 0;
         let is_64bit = feature_incompat & JBD2_INCOMPAT_64BIT != 0;
-        let maxlen = (be32(&sb, 0x10) as u64).min(n_blocks);
+        let maxlen = (be32(&sb, 0x10) as u64).min(jblocks.len() as u64);
         let first = be32(&sb, 0x14) as u64;
 
         let ranges = self.inode_table_ranges();
@@ -658,7 +691,12 @@ impl Volume {
 
     /// Walk live directories from root, collecting deleted regular files keyed
     /// by inode (so multiple stale links don't duplicate).
-    fn walk(&self, src: &Source, found: &mut BTreeMap<u32, (PathBuf, u64)>) -> Result<()> {
+    fn walk(
+        &self,
+        src: &Source,
+        found: &mut BTreeMap<u32, PathBuf>,
+        directories: &mut journal_names::DirectoryBlocks,
+    ) -> Result<()> {
         let mut visited: HashSet<u32> = HashSet::new();
         let mut stack: Vec<(u32, PathBuf, usize)> = vec![(ROOT_INODE, PathBuf::new(), 0)];
 
@@ -674,10 +712,23 @@ impl Volume {
                 continue;
             }
             // The directory is live, so its block map is intact.
-            let data = match self.read_file_data(src, &inode, dir_size(&inode)) {
+            let size = dir_size(&inode).min(src.size);
+            if size == 0 || size > self.size() {
+                continue;
+            }
+            let blocks = match self.map_blocks(src, &inode, size.div_ceil(self.block_size)) {
+                Ok(blocks) => blocks,
+                Err(_) => continue,
+            };
+            let data = match self.read_mapped_data(src, size, &blocks) {
                 Ok(d) => d,
                 Err(_) => continue,
             };
+            if let Some(seed) = self.directory_checksum_seed {
+                let seed = journal_names::crc32c(seed, &dir_ino.to_le_bytes());
+                let seed = journal_names::crc32c(seed, &inode_generation(&inode).to_le_bytes());
+                directories.insert_leaves(&path, seed, &blocks, &data, self.block_size as usize);
+            }
 
             for entry in self.parse_dir_block(&data) {
                 if entry.name == "." || entry.name == ".." || entry.ino == 0 {
@@ -699,10 +750,9 @@ impl Volume {
                         ));
                     }
                 } else if mode & MODE_FMT == MODE_REG && deleted {
-                    let size = reg_size(&child);
                     found
                         .entry(entry.ino)
-                        .or_insert_with(|| (path.join(sanitize_component(&entry.name)), size));
+                        .or_insert_with(|| path.join(sanitize_component(&entry.name)));
                 }
             }
         }
@@ -764,22 +814,6 @@ impl Volume {
             }
             pos += step;
         }
-    }
-
-    /// Read up to `size` bytes of a file's content from its inode block map.
-    fn read_file_data(&self, src: &Source, inode: &[u8], size: u64) -> Result<Vec<u8>> {
-        if size == 0 || size > self.total_blocks.saturating_mul(self.block_size) {
-            return Ok(Vec::new());
-        }
-        // A recovered file cannot contain more bytes than the source holds;
-        // clamp so a corrupt size can't drive a huge allocation.
-        let size = size.min(src.size);
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let num_blocks = size.div_ceil(self.block_size);
-        let blocks = self.map_blocks(src, inode, num_blocks)?;
-        self.read_mapped_data(src, size, &blocks)
     }
 
     fn read_mapped_data(&self, src: &Source, size: u64, blocks: &[u64]) -> Result<Vec<u8>> {
