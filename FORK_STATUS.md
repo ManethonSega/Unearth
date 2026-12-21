@@ -9,7 +9,8 @@ reference. The fork has no published GitHub release. This work remains isolated
 from Xel USB Importer.
 
 - [Upstream 0.4.1 baseline](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686)
-- [Metadata-only overwrite handling qualification](#metadata-only-overwrite-handling)
+- [Latest qualified main code `a8e0858`](https://github.com/ManethonSega/Unearth/commit/a8e08581c069f35e4e2e3456d4f5be590b5c37df)
+- [Metadata-only overwrite handling](#metadata-only-overwrite-handling)
 - [Reference-backed recovery milestone `83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6c08fdacb3819e3114554a2dfed47b57)
 - [Original repair qualification commit `3d231b3`](https://github.com/ManethonSega/Unearth/commit/3d231b3055cf9c1966da67339dbf91ff9aac27e8)
 - [Changes from 0.4.1 through PR #4](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...83e7da2e6c08fdacb3819e3114554a2dfed47b57)
@@ -29,9 +30,22 @@ from Xel USB Importer.
 
 ## Verification on main
 
-See the [main CI runs](https://github.com/ManethonSega/Unearth/actions/workflows/ci.yml?query=branch%3Amain), the [main ext4 qualification runs](https://github.com/ManethonSega/Unearth/actions/workflows/xel-ext4.yml?query=branch%3Amain), and the [overwrite handling results](#metadata-only-overwrite-handling) for PR #6.
+Verified after merging [PR #6](https://github.com/ManethonSega/Unearth/pull/6) at [`a8e0858`](https://github.com/ManethonSega/Unearth/commit/a8e08581c069f35e4e2e3456d4f5be590b5c37df).
 
-The table below records [PR #4](https://github.com/ManethonSega/Unearth/pull/4) on [`83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6c08fdacb3819e3114554a2dfed47b57), before the default export policy introduced in PR #6.
+| Check | Result |
+| --- | --- |
+| Full Rust CI | 555 tests passed, with zero failed or ignored. Formatting, Clippy, and the heap example check passed. [CI run](https://github.com/ManethonSega/Unearth/actions/runs/50896526778) |
+| Kernel ext4 journal | All 11 cases passed. With explicit export enabled, the unmodified kernel fixture returned the original filename and exact 8,192 bytes. Both the intact and overwritten controls were report-only under the default. [Ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/50896526773) |
+| Generated correlation images | Ten cases passed, with five exact exports and five refusals. [Ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/50896526773) |
+| Public NIST DFR-01 | Reference-backed recovery exported the exact 712-byte `Botein.txt`. Duplicate, allocated, and erased controls produced no export. [Ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/50896526773) |
+| Original metadata-only benchmark | The reporting check and overwrite gate passed. The positive gate still fails, and the original score remains exit 2. `Botein.txt` has no usable metadata map, and intact free-block metadata candidates are also report-only by default. [Ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/50896526773) |
+
+Source hashes stayed unchanged across the tested images. See the
+[original benchmark findings and export policy](#metadata-only-overwrite-handling).
+
+### Earlier verification on main
+
+These results record [PR #4](https://github.com/ManethonSega/Unearth/pull/4) on [`83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6c08fdacb3819e3114554a2dfed47b57), before PR #6 changed the default export policy.
 
 | Check | Result |
 | --- | --- |
@@ -50,15 +64,15 @@ The table below records [PR #4](https://github.com/ManethonSega/Unearth/pull/4) 
 
 ## Remaining limits
 
-- An ext4 journal name depends on surviving, valid metadata for the file and a reachable directory. Verify exported content against a known original hash or another independent reference when available. An overwritten free block can still produce an unverified export.
+- An ext4 journal name depends on surviving, valid metadata for the file and a reachable directory. Verify exported content against a known original hash or another independent reference when available. An explicit inspection export can contain overwritten bytes.
 - Automatic resume requires an unchanged, identifiable regular-file source and a version 2 checkpoint. Legacy checkpoints and raw-device reads require a fresh run. Raw-device imaging can still record progress.
 - Qualification covered disposable and benchmark images. Physical USB qualification and Xel USB Importer integration remain outside this result.
 
 
 ## Metadata-only overwrite handling
 
-The overwrite handling in [PR #6](https://github.com/ManethonSega/Unearth/pull/6) was tested against the original benchmark inputs. In the NIST DFR-01 image, directory slack names `Botein.txt` at inode
-13. The live inode and its sole descriptor-referenced journal copy have the
+The [PR #6 verification](#verification-on-main) used the original benchmark
+inputs. In the NIST DFR-01 image, directory slack names `Botein.txt` at inode 13. The live inode and its sole descriptor-referenced journal copy have the
 same generation (`406633874`), zero size, and zero extent entries. The old
 journal descriptor names inode-table block 293 and its payload at journal
 block 5. There is no surviving metadata map or length for that file in those
@@ -72,14 +86,15 @@ block was overwritten after deletion. Both images still produce unverified
 metadata rows, with an empty digest and no named export by default. The opt-in
 `--export-unverified-ext4` saves the current bytes for inspection, including
 changed bytes from the overwrite control, with an unverified status. Fully
-unwritten extents still export logical zeros.
+unwritten extents still export logical zeros. See the
+[README commands for reporting and inspection](README.md#review-unverified-ext4-metadata-candidates).
 
 The original strict benchmark still exits 2. Its overwrite gate now passes
 under the safe default. Its positive gate requires byte exports from the
 metadata-only cases and remains unmet. The independent reference-backed
 NIST test and explicit journal exports are checked separately.
 
-The [hosted ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/50894134462) passed 11 journal cases, 10 generated correlation cases, and the NIST reference-backed and negative controls. The tested implementation was unchanged by the benchmark caller update. [Full CI](https://github.com/ManethonSega/Unearth/actions/runs/50894510741) then passed 555 tests with zero failures or ignored tests. The Rust 1.89 all-target check passed locally.
+Before the merge, the branch passed [ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/50894134462) and [full CI](https://github.com/ManethonSega/Unearth/actions/runs/50894510741). The Rust 1.89 all-target check passed locally.
 
 ## Earlier correlation and byte broker qualification
 
