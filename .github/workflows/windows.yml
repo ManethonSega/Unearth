@@ -1,0 +1,49 @@
+name: Windows imaging
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows.yml
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+      - tests/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows.yml
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+      - tests/**
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ntfs:
+    name: Native Windows x64 MSVC and NTFS
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Confirm the native test environment
+        shell: pwsh
+        run: |
+          $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot([IO.Path]::GetTempPath()))
+          if ($drive.DriveFormat -ne "NTFS" -or $drive.DriveType -ne "Fixed") {
+            throw "A local fixed NTFS test directory is required"
+          }
+          Write-Host "Temporary volume $($drive.Name) $($drive.DriveFormat)"
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup component add clippy
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustc -vV
+      - name: Native regression including crash and retry subprocesses
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: Windows lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Install minimum Rust toolchain
+        run: rustup toolchain install 1.89.0-x86_64-pc-windows-msvc --profile minimal
+      - name: Windows imaging on Rust 1.89
+        run: cargo +1.89.0-x86_64-pc-windows-msvc test --locked --lib image::

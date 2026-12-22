@@ -40,7 +40,7 @@ from Xel USB Importer.
 - Linux CLI users can explicitly opt in to guarded whole-disk resume on
   qualifying, independently write-protected SCSI media. See the
   [requirements and commands](README.md#image-a-failing-drive-first-recommended).
-  Windows retains strict v2 behavior.
+  Windows support is described separately below.
 - The independent data-protection review led to private new Unix images,
   exclusive guarded map ownership across replacements, no-clobber summary
   creation and fingerprint checks before checkpoint publication.
@@ -51,6 +51,16 @@ from Xel USB Importer.
   a full 1 GB file, sparse offsets through 8 TB, 119,209 synthetic digest
   records and six QEMU checks. Full multi-terabyte copying, physical power
   loss and USB hardware remain unqualified.
+
+### Stage E Windows imaging
+
+Windows v3 supports ordinary files on fixed local NTFS storage. Volume and
+file identity, source sharing, committed content verification, an exclusive
+map claim and write-through replacement protect checkpoint transitions.
+Stage E retains v2 compatibility and does not enable Windows physical drive
+resume. See [usage](README.md#image-a-failing-drive-first-recommended) and
+[Windows verification](tests/imaging/README.md#native-windows).
+The historical PR #8 results below predate these changes.
 
 ## PR #8 crash resume and Unicode
 

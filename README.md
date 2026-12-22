@@ -380,8 +380,8 @@ so the partial image is obvious). Zero runs are skipped, so an image of a
 mostly-empty drive stays small on a filesystem that supports sparse files.
 
 Use `--map` to record durable progress and unreadable regions. New imaging
-maps use v3 on Unix filesystems that provide a stable file identity including
-creation time. File resume requires the original, unchanged regular-file source,
+maps use v3 on supported local Windows NTFS volumes and Unix filesystems
+that provide stable file identities including creation time. File resume requires the original, unchanged regular-file source,
 the same output file and the same byte range. The initial checkpoint is saved
 before copying, followed by checkpoints every 64 MiB and on cancellation or
 completion. SHA-256 hashes of committed spans are checked on resume. A dirty
@@ -410,6 +410,31 @@ the initial checkpoint is durable and depends on filesystem sync semantics.
 unearth image card.img copy.img --map copy.map
 unearth image card.img copy.img --map copy.map --resume
 ```
+
+**Windows v3** uses the same commands in PowerShell. Use ordinary image
+files, single links and a new map name on local fixed NTFS storage. For example,
+after verifying the paths, run the first command once. Use the second only
+after an interruption.
+
+```powershell
+unearth image D:\card.img E:\copy.img --map E:\copy.map
+unearth image D:\card.img E:\copy.img --map E:\copy.map --resume
+```
+
+Unearth checks the volume serial, file ID and creation time, denies competing
+writers during the copy, and temporarily reserves a sibling file ending in
+`.unearth-lock`. A fresh NTFS v3 run refuses an existing map. During resume,
+it checks committed image hashes and compares the readable committed bytes
+and pending retry data with the source. This adds read time proportional to
+progress. Keep the entire source unchanged, including the uncopied tail.
+Use trusted directories. An alternate data stream is unsuitable as an image
+or map. Do not remove active lock files.
+
+Existing Windows v2 maps keep their strict stamp checks. Fresh jobs on
+recognized unsupported storage (for example ReFS, removable or network
+volumes) retain v2. A failed identity check cannot downgrade a v3 resume.
+Windows physical drive resume and physical power loss remain unqualified.
+See [native Windows checks](tests/imaging/README.md#native-windows).
 
 **Experimental Linux device resume** requires an explicit choice on both
 runs. Use only a verified, unmounted, kernel read-only whole SCSI disk and

@@ -109,3 +109,7 @@ recovery.
 Run `cargo test --locked --lib image::` for focused checkpoint and device checks.
 The [imaging qualification guide](tests/imaging/README.md) covers the optional
 scale and QEMU exercises. Use generated test data and disposable VM disks only.
+
+For Windows-specific changes, see [native Windows CI](tests/imaging/README.md#native-windows).
+Keep platform calls in `image::windows` behind safe wrappers and keep v2
+stamp serialization compatible with older maps.
