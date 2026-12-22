@@ -76,3 +76,9 @@ debug = 1
 # Safe Linux exclusive block opens and device numbers. Already used by tempfile.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+# Safe handle identity, volume checks and write-through checkpoint replacement.
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+winsafe = { version = "0.0.29", features = ["kernel"] }
+atomicwrites = "0.4.4"

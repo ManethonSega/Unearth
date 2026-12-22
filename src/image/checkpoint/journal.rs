@@ -10,7 +10,7 @@ const LIMIT: usize = 4096;
 const MAGIC: &str = "unearth-journal-1";
 
 pub(super) struct Journal {
-    file: File,
+    pub(super) file: File,
     offset: usize,
     generation: usize,
     chain: String,
@@ -67,7 +67,11 @@ pub(super) fn publish(
         *owner = Some(file.try_clone()?);
         file
     } else {
-        tmp.persist(path).map_err(|e| e.error)?
+        #[cfg(windows)]
+        let file = windows::publish(tmp, path)?;
+        #[cfg(not(windows))]
+        let file = tmp.persist(path).map_err(|e| e.error)?;
+        file
     };
     #[cfg(unix)]
     File::open(
@@ -108,6 +112,10 @@ impl Journal {
     pub(super) fn append(&mut self, path: &Path, hash: &str) -> Result<()> {
         // Only write through the handle created by this process, never
         // through a newly resolved map path that could alias another file.
+        #[cfg(windows)]
+        if windows::identity(&self.file)? != windows::identity(&File::open(path)?)? {
+            bail!("journal file was replaced");
+        }
         if self.full()
             || !is_hash(hash)
             || file_stamp(&self.file)? != file_stamp(&File::open(path)?)?
@@ -177,7 +185,7 @@ pub(super) fn load(bytes: &[u8], start: u64, end: u64) -> Result<V3> {
     Ok(state)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     fn base(end: u64) -> String {
@@ -185,6 +193,7 @@ mod tests {
         format!("{s}checksum {}\n", checksum(s.as_bytes()))
     }
 
+    #[cfg(unix)]
     #[test]
     fn guarded_map_claim_and_replacement_are_exclusive() {
         let tmp = tempfile::tempdir().unwrap();

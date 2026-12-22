@@ -12,6 +12,8 @@ use anyhow::{bail, Context, Result};
 
 /// A read-only handle to a block device or disk image.
 pub struct Source {
+    #[cfg(windows)]
+    pub(crate) path: std::path::PathBuf,
     #[cfg(target_os = "linux")]
     pub(crate) protected: bool,
     file: File,
@@ -136,6 +138,8 @@ impl Source {
         }
 
         Ok(Source {
+            #[cfg(windows)]
+            path: path.to_owned(),
             #[cfg(target_os = "linux")]
             protected: false,
             file,
@@ -309,6 +313,10 @@ pub fn check_distinct_paths(first: &Path, second: &Path) -> Result<()> {
         )
     };
     if let (Some(a), Some(b)) = (normalized(first), normalized(second)) {
+        #[cfg(windows)]
+        if a.to_string_lossy().to_uppercase() == b.to_string_lossy().to_uppercase() {
+            bail!("output paths identify the same Windows file");
+        }
         if a == b {
             bail!("output paths identify the same file");
         }
