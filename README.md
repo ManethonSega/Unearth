@@ -8,9 +8,9 @@ Unearth is a read-only Rust toolkit for imaging damaged media, recovering delete
 
 [Install this fork](#install-the-unearth-fork) · [Create or resume an image](#image-a-failing-drive-first-recommended) · [Recover ext4 files](#review-unverified-ext4-metadata-candidates) · [Compare with 0.4.1](#what-this-fork-changes-from-unearth-041) · [Verification history](FORK_STATUS.md#verification-on-main)
 
-## Virtual hardware qualification (Stages F to J)
+## What's new on main: virtual hardware qualification (Stages F to J)
 
-This candidate extends Linux guarded imaging to independently identified local
+**22 December 2026 · [PR #14](https://github.com/ManethonSega/Unearth/pull/14) merged.** The [merge commit](https://github.com/ManethonSega/Unearth/commit/ef6e3c7df4df598973627f5b8215defbf3eb4251) preserves the exact qualified PR tree. This update extends Linux guarded imaging to independently identified local
 OpenZFS pools, checks native sector alignment, and adds repeatable virtual
 USB, storage power-loss and RAIDZ2 regression fixtures. It does not change
 the ext4 recovery policy or Windows imaging paths.
@@ -19,16 +19,18 @@ the ext4 recovery policy or Windows imaging paths.
 - QEMU tests cover USB BOT with hidden identity (refused for guarded resume), UAS detach and reconnect, wrong identity refusal and a 4 TB virtual 4Kn device.
 - Linux guarded ZFS destinations require a healthy pool, independently identified local member disks, a writable dataset and `sync=standard` or `sync=always`. A changed topology or degraded pool stops guarded acquisition. V3 output identity uses pool and dataset GUIDs rather than the transient mount device number.
 
-**Local evidence:** 576 Rust tests passed. The exact TrueNAS 25.10.2 kernel
+**Qualification evidence:** 576 local Rust tests passed before the merge; the merged tree matches that revision exactly. A focused post-merge run passed all 27 Linux imaging tests. The exact TrueNAS 25.10.2 kernel
 and OpenZFS 2.3.4 tools passed an eleven-member RAIDZ2 test with 4 TB virtual
 members, including a guest cut, remount with changed device ID, quota
 exhaustion, one/two offline members, a clean scrub and refusal to import
 with three missing. The source was unchanged. This tests virtual capacity,
-not sustained 4 TB imaging or real power loss.
+not sustained 4 TB imaging or real power loss. Full installed TrueNAS appliance qualification remains outstanding; Stage K (physical hardware) was not started.
 
-[Qualification methods and limits](tests/imaging/README.md#stages-f-to-j-virtual-hardware-laboratory) · [Candidate status](FORK_STATUS.md#stages-f-to-j-candidate)
+**Post-merge CI:** [Linux](https://github.com/ManethonSega/Unearth/actions/runs/51043369581) passed 575 instrumented tests, [native Windows](https://github.com/ManethonSega/Unearth/actions/runs/51043369479) passed 577 stable tests and 28 Rust 1.89 imaging tests, and [ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/51043369496) passed 11 journal cases and 10 correlation cases. Windows virtual storage and guarded disk tests also passed. All Rust test runs reported zero failures and zero ignored tests; counts overlap. The original metadata-only `Botein.txt` positive gate remains unmet; the reference-backed candidate is byte-exact and still labeled unverified.
 
-## What's new on main
+[Qualification methods and limits](tests/imaging/README.md#stages-f-to-j-virtual-hardware-laboratory) · [Verification on main](FORK_STATUS.md#pr-14-verification)
+
+## Earlier Windows improvements
 
 **22 December 2026 · [PR #12](https://github.com/ManethonSega/Unearth/pull/12) merged and verified.** Windows users can resume imaging on more storage types and continue older file carving jobs without exporting the same files twice.
 
@@ -37,9 +39,9 @@ not sustained 4 TB imaging or real power loss.
 - **[Older Windows scans](#resume-a-carving-scan).** Repeat the original scan with `--resume`. Unearth replays saved progress without writing files, checks existing exports and upgrades valid V1 and older V2 checkpoints. It also handles V1 stops inside a chunk and preserves specific Office and archive extensions.
 - **Older Windows images.** V2 maps still work. FAT32 and exFAT can give two different writes the same timestamp. Unearth now checks the copied bytes, zero-filled bad regions and unwritten tail before continuing.
 
-### Verified results and limits
+### Earlier verified results and limits
 
-Post-merge results for [`d9560f2`](https://github.com/ManethonSega/Unearth/commit/d9560f299ef8f97bded1b89c47fcf01941e92d6b). The suites overlap, so their counts should be read separately.
+Historical PR #12 post-merge results for [`d9560f2`](https://github.com/ManethonSega/Unearth/commit/d9560f299ef8f97bded1b89c47fcf01941e92d6b). The suites overlap, so their counts should be read separately.
 
 | Check | Result |
 | --- | --- |
@@ -50,18 +52,18 @@ Post-merge results for [`d9560f2`](https://github.com/ManethonSega/Unearth/commi
 
 **Recovery evidence.** The original metadata-only benchmark passes overwrite protection. It still cannot reconstruct `Botein.txt` because both the size and block map were erased. The reference-backed export stays `unverified`. [Full results](FORK_STATUS.md#verification-on-main)
 
-**Earlier [scale and interruption tests](tests/imaging/README.md)** covered a full 1 GB file, sparse end ranges through 8 TB, 119,209 simulated journal records and six QEMU checks. At the 4 TB scale, journal writes totaled 519 MB versus about 124 GB calculated for the old V3 digest list. Full multi-terabyte copying, physical USB adapters and actual power loss still need physical testing. The candidate adds separate virtual ZFS qualification below.
+**Earlier [scale and interruption tests](tests/imaging/README.md)** covered a full 1 GB file, sparse end ranges through 8 TB, 119,209 simulated journal records and six QEMU checks. At the 4 TB scale, journal writes totaled 519 MB versus about 124 GB calculated for the old V3 digest list. Full multi-terabyte copying, physical USB adapters and actual power loss still need physical testing. PR #14 adds separate virtual ZFS qualification above.
 
 ### What this fork changes from Unearth 0.4.1
 
-[Original 0.4.1](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686) already included read-only access, sparse imaging, bad-sector retries, carving, undelete, journaled inode recovery and MCP. The table covers the changes since that release. [Milestones and evidence](FORK_STATUS.md#changes-since-upstream-041) · [Full code comparison](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...d9560f299ef8f97bded1b89c47fcf01941e92d6b)
+[Original 0.4.1](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686) already included read-only access, sparse imaging, bad-sector retries, carving, undelete, journaled inode recovery and MCP. The table covers the changes since that release. [Milestones and evidence](FORK_STATUS.md#changes-since-upstream-041) · [Full code comparison](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...ef6e3c7df4df598973627f5b8215defbf3eb4251)
 
 | Area | Original behavior | What this fork adds |
 | --- | --- | --- |
 | Source protection | An output or report could point back to the input. | Checks aliases among the source, image, maps, reports and summaries before writing. Locks the image, creates private Unix images and protects guarded maps and summaries. |
 | Imaging after a crash | The map recorded progress and bad regions without checking the committed image bytes. | V3 writes an initial checkpoint, binds the source, destination and range, verifies SHA-256 for 64 MiB spans and recopies only the uncommitted tail. A bounded retry log protects partially repaired sectors. |
 | Checkpoint cost | The original map had no per-span hashes. | Sequential copies append chained digests, alternate checksummed headers and compact the map periodically. An intact header can survive a torn update. Earlier V3 snapshots remain readable. |
-| Whole-disk resume | A device path and position could refer to different media after reconnection. | Guarded Linux SCSI and Windows whole-disk jobs check persistent identity, geometry and nine 64 KiB samples. Missing or conflicting evidence stops resume. The Linux candidate validates sector alignment and local ZFS destination topology. |
+| Whole-disk resume | A device path and position could refer to different media after reconnection. | Guarded Linux SCSI and Windows whole-disk jobs check persistent identity, geometry and nine 64 KiB samples. Missing or conflicting evidence stops resume. Linux validates sector alignment and local ZFS destination topology; it binds ZFS output identity to the pool and dataset GUIDs. |
 | Carving and duplicate files | V1 trusted a saved cursor. Generated names could collide with existing files. | Checks the input, options, output directory and saved hashes. Stages exports, avoids overwrites, restores duplicate tracking and resumes at the next signature position. |
 | FAT, exFAT and NTFS | A short read could leave a partial export. | Checks the length of each staged file and syncs it before publication. Reports the actual destination name and skips incomplete copies. |
 | Deleted ext4 names | Directory slack could lose a name even when the journal retained it. | Checks committed JBD2 v3 directory records and matching inode generations. Prefers validated journal names over stale entries and suppresses ambiguous paths. |
