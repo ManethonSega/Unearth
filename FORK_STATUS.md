@@ -53,10 +53,10 @@ from Xel USB Importer.
 | Check | Result |
 | --- | --- |
 | Rust 1.89.0 regression | 565 tests passed, including doc tests; zero failed or ignored. |
-| Rust 1.89.0 Clippy | All targets and the heap example passed with warnings denied. Formatting passed. |
+| Rust 1.89.0 Clippy | All targets and the heap example passed with warnings denied. Formatting passed. Stable 1.100.1 all-target Clippy and formatting passed after two additional syntax-only lint fixes. |
 | Imaging | Abrupt subprocess exits before and after the periodic checkpoint, sparse dirty-tail cleanup, interrupted tail resizing, torn retry replay, source/output replacement or change, map corruption, invalid ranges, v2 compatibility and scattered retry recovery passed. |
 | Unicode | Valid surrogate pairs and malformed escapes, including a real MCP triage request containing an escaped filename, passed. |
-| ext4 | Existing Rust ext4 and journal regressions passed. The previous kernel and public NIST results below describe the qualified main baseline. |
+| ext4 | Existing Rust ext4 and journal regressions passed. Ten independent generated correlation cases (five exact exports, five refusals) and the original NIST reference-backed 712-byte file plus duplicate, allocated and erased controls passed with source hashes unchanged. The kernel-created journal and original metadata-only workflow results below describe the prior qualified main baseline. |
 
 ### Data-protection review
 

@@ -56,7 +56,9 @@ fn hex_bytes(s: &str) -> Result<Vec<u8>> {
         bail!("invalid retry payload length");
     }
     s.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| {
             let text = std::str::from_utf8(p)?;
             Ok(u8::from_str_radix(text, 16)?)
@@ -311,7 +313,7 @@ impl V3 {
         }
         if pos > self.pos {
             let first = (self.pos - self.start) / HASH_SPAN;
-            if (self.pos - self.start) % HASH_SPAN != 0
+            if !(self.pos - self.start).is_multiple_of(HASH_SPAN)
                 && self.chunk_hash(out, first, &[])? != self.hashes[first as usize]
             {
                 bail!("committed image content changed while extending");
