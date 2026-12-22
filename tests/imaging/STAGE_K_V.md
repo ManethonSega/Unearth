@@ -25,6 +25,65 @@ opt-in because the complete acquisition, resume and independent hashing can
 take many hours. This is a sparse logical traversal, not dense retained
 4 TB imaging or hardware speed qualification.
 
+### Persistent cloud execution of K.1 and K.5
+
+The initial local 4 TB attempt on 22 December 2026 created a sparse source of
+4,000,000,000,000 bytes, but the execution session terminated before the first
+independent digest completed. This is not a pass, and the same temporary
+session must not be relied on for multi-hour execution.
+
+One isolated Linux cloud VM can run both remaining gates. For example, an
+AWS EC2 `m7i.xlarge` (4 vCPU, 16 GiB RAM) with nested virtualization enabled
+and a 64 GiB or larger gp3 root disk is a suitable candidate; alternatively
+use a Google Compute Engine Intel N2 VM with nested virtualization enabled.
+See the provider's [EC2 nested virtualization guide](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nested-virtualization.html)
+and [Compute Engine nested virtualization guide](https://docs.cloud.google.com/compute/docs/instances/nested-virtualization/enabling).
+Confirm available RAM, actual free disk space, KVM access, region availability,
+cost authorization and VM persistence before launch. The eleven 4 TB virtual
+members and 4 TB source are sparse files, not separately purchased cloud volumes.
+Do not use a spot/preemptible instance for the full-acquisition gate.
+
+On the authorized dedicated host, check out the exact candidate revision,
+build `cargo build --release --locked`, and record `git rev-parse HEAD`,
+`git rev-parse HEAD^{tree}`, `sha256sum target/release/unearth`, `uname -a`,
+CPU, RAM, filesystem and disk space. Run the existing 4 TB procedure as a
+single persistent, unprivileged transient service (not a timer, cron job,
+or repeating workflow). For example, from the checkout as the lab user:
+
+```sh
+LAB=$(mktemp -d "$HOME/ue-kv-XXXXXXXX")
+REPO=$(pwd -P)
+sudo systemd-run --unit=ue-k1-full --uid="$(id -u)" --gid="$(id -g)" \
+  --property=Type=exec --property=RemainAfterExit=yes \
+  --property="WorkingDirectory=$REPO" \
+  --property="StandardOutput=append:$LAB/k1.log" \
+  --property=StandardError=inherit \
+  /usr/bin/python3 -u "$REPO/tests/imaging/stage_k_scale.py" \
+    --binary "$REPO/target/release/unearth" --work-dir "$LAB" --full-4tb
+```
+
+The procedure logs distinct acquisition, hashing and resume phases, independently
+verifies the entire source and both image digests, and requires a complete V3
+checkpoint with all expected span hashes, no bad/pending regions, and a valid
+checksum. Do not mark K.1 passed unless the final exit status is zero and the
+complete log records both 4 TB results and the unchanged source. Collect the
+log and `systemctl show ue-k1-full -p Result -p ExecMainStatus -p ActiveState`
+after completion. No source hash, map validation or resume verification is
+omitted to meet a cloud runtime limit.
+
+Focused local verification of this stronger evidence gate passed three unit
+tests (including incomplete or invalid maps), plus the full 2 GiB sparse
+acquisition and resume with the unchanged reference SHA-256 and 32 verified
+V3 span records. This does not substitute for the 4 TB run.
+
+For K.5, use the same host's actual KVM access and the procedure below, with
+the verified original ISO. Only loopback guest console and service endpoints
+are needed: use an authorized private SSH or AWS Systems Manager port-forwarded
+session; do not expose VNC, SMB, web administration or SSH guest ports to the
+public Internet. Use two separate fresh fixture directories, and collect the
+full appliance logs before destroying only the isolated test resources. No
+permanent server, public runner registration or scheduled continuation is needed.
+
 ## K.2: advanced USB failure controls
 
 Use the same general Debian kernel and tools as Stage G.
@@ -136,7 +195,7 @@ The harnesses are additional opt-in fixtures, not a change to the default recove
 | --- | --- |
 | K.1, bounded full-span test | 2,147,483,648 bytes copied and reverified; SHA-256 `9a06e901056f23e5b718d0f70fca68ffa608f33c854e4b88ec648cdeedeccc8b`. Initial copy 11.90 s (172.14 MiB/s logical), complete resume verification 8.52 s, peak child RSS 12,672 KiB, 2,166,784 allocated output bytes, final map 2,488 bytes. Source unchanged. |
 | K.1, dense 2 GiB | All 2,147,483,648 bytes allocated and copied; SHA-256 `00c161d4abb76c0e7e610e809a1c161a6ded360549cb6f1c5e320119545d89d8`. Copy 12.94 s (158.24 MiB/s), complete resume verification 9.14 s, peak child RSS 13,412 KiB. Source unchanged. |
-| K.1, 4 TB full logical run | **Not executed.** At the measured rate initial traversal alone would take approximately 6.2 hours, excluding hashing, retries and resume. Prior high-offset F/G tests are not a full traversal. |
+| K.1, 4 TB full logical run | **Incomplete.** The local attempt created the full sparse source but was terminated before initial SHA-256 completed. At the measured rate initial traversal alone would take approximately 6.2 hours, excluding hashing, retries and resume. Prior high-offset F/G tests are not a full traversal. A persistent cloud host is required for the uninterrupted benchmark. |
 | K.2 | Five passed: exact 4 KiB EIO report with nonzero exit; four KiB recovered on retry with no remaining bad regions; capacity change and sector geometry change refused with unchanged saved hashes; 8 MiB throttled copy matched. Source unchanged in all boots. |
 | K.3 | Five passed: initial and periodic durable-prefix replays (96 MiB and 32 MiB copied), both headers invalid refusal, committed-byte corruption refusal, stale tail byte-exact recopy. Refusals did not modify the affected files; source unchanged. |
 | K.4 | Actual TrueNAS 25.10.2 kernel and OpenZFS 2.3.4, 11 sparse 4 TB members and one independent replacement. 344 KiB resilvered with zero errors; the corruption injection produced 12 checksum errors on the replacement and the scrub repaired 56 KiB with no known data errors. The complete 96 MiB image remained exact; guarded resume was refused while counters remained nonzero. After removing the injector, the clean scrub reported 0 B repaired and zero errors, counters were cleared and resume passed byte verification. Source unchanged. |
