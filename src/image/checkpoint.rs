@@ -40,6 +40,12 @@ pub(super) fn output_identity(_cp: &Checkpoint<'_>, file: &File) -> Result<Strin
         // Inode numbers can be reused after unlink. Without a birth time
         // keep the older strict v2 behavior, including the modification stamp.
         let birth = m.created()?.duration_since(std::time::UNIX_EPOCH)?;
+        #[cfg(target_os = "linux")]
+        if _cp.guard.is_some() {
+            if let Some(id) = super::device::zfs::persistent_identity(file)? {
+                return Ok(format!("{id}:{}:{}", m.ino(), birth.as_nanos()));
+            }
+        }
         Ok(format!("{}:{}:{}", m.dev(), m.ino(), birth.as_nanos()))
     }
     #[cfg(windows)]

@@ -108,3 +108,108 @@ partial checkpoint without replacing the original export.
 A separate V1 test recreates the original chunk-start cursor after a
 file-count stop. It checks refusal of traversal names, altered digests,
 a truncated record and a mismatched range before a successful migration.
+
+## Stages F to J virtual hardware laboratory
+
+These are one-shot, opt-in tests. They do not use host block devices, modify
+host storage configuration, or schedule future runs. Every virtual drive is a
+new temporary regular file. Run the tests on an isolated machine with QEMU
+x86-64, GNU cpio, static BusyBox, enough temporary storage, and a trusted
+local release build. Do not copy the guest shell fragments onto a real server.
+
+### F: multi-terabyte offsets and sector geometry
+
+The scale script above additionally tests three 192 MiB ranges on a sparse
+4,000,000,000,000-byte source: the beginning, across 2 TiB and the end. Each
+case interrupts after a periodic checkpoint, dirties an uncommitted hole,
+resumes byte-exactly, then tampers with committed data and checks refusal
+without changing either image or map. Source ranges and file metadata are
+checked independently. The USB exercise below also checks capacity and
+logical sector size on a real guest block-device interface, rather than a
+regular file. The 4 TB capacity is virtual; only the named ranges are read.
+
+### G: USB storage transport
+
+Use a **general** Debian 6.12.117+deb13 amd64 kernel (not the cloud kernel),
+with the matching xHCI, USB storage, UAS, SCSI and ext4 modules.
+
+```sh
+python3 tests/imaging/virtual_usb.py --binary target/release/unearth \
+  --kernel "$KERNEL" --modules "$MODULES" --busybox "$BUSYBOX"
+```
+
+The test uses the guest kernel's USB BOT and UAS drivers with a QEMU xHCI
+controller. BOT suppresses the necessary VPD data in this fixture; guarded
+resume is refused, while a fresh read-only copy is byte-exact. UAS exposes
+strong identity. It exercises native 4Kn alignment, actual QMP device
+removal while imaging, unchanged map on disconnect, wrong WWID refusal,
+reconnection on another port and SHA-256 on the last 8 MiB of a sparse
+4 TB virtual block device. The native source remains read-only. This is not
+evidence for the firmware or write-blocking behavior of an actual USB bridge.
+
+### H: kernel durable-write replay
+
+Use the same general Linux kernel with dm-mod and dm-log-writes. Supply a
+trusted dmsetup binary with its libraries and build the replay tool from the
+[log-writes project](https://github.com/josefbacik/log-writes/tree/7b70d8a6863c5de30933d42a7672d35d01d2dc6c)
+at that commit.
+
+```sh
+python3 tests/imaging/power_replay.py --binary target/release/unearth \
+  --kernel "$KERNEL" --modules "$MODULES" --busybox "$BUSYBOX" \
+  --dmsetup "$DMSETUP" --replay-log "$REPLAY_LOG"
+```
+
+The [kernel's dm-log-writes target](https://docs.kernel.org/admin-guide/device-mapper/log-writes.html)
+records completed writes in durable flush/FUA order. The guest marks the
+initial and first periodic checkpoint, kills the imaging process, then
+finishes recording. Each mark is replayed onto an independent pristine ext4
+destination, excluding later writes and the clean unmount. Mounting the replay
+at the same virtual device number preserves the original filesystem identity.
+An initial mark with no durable map must start a new acquisition rather than
+overwrite an unpublished output. The periodic replay must copy only the final
+32 MiB of the 96 MiB source. Both compare all bytes and check the host's source
+SHA-256. This models loss of unflushed writes, not a physical device lying about
+flush completion or a real power cut.
+
+### I and J: RAIDZ2 on the TrueNAS SCALE 25.10.2 storage stack
+
+The pinned packages are from the
+[official TrueNAS 25.10.2 release](https://download.truenas.com/TrueNAS-SCALE-Goldeye/25.10.2/packages/).
+The fetch script checks all seven package SHA-256 values from the release's
+Packages.gz before extracting them into a new directory. No packages are
+installed and no maintainer scripts are run. The private QEMU guest boots
+the production TrueNAS kernel, 6.12.33-production+truenas, and uses the
+distributed OpenZFS 2.3.4 kernel module and tools.
+
+```sh
+python3 tests/imaging/fetch_truenas_stack.py "$STACK"
+LD_LIBRARY_PATH="$STACK/root/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+python3 tests/imaging/virtual_zfs.py --binary target/release/unearth \
+  --kernel "$STACK/root/boot/vmlinuz-6.12.33-production+truenas" \
+  --modules "$STACK/root/lib/modules/6.12.33-production+truenas" \
+  --zfs-root "$STACK/root" --busybox "$BUSYBOX"
+```
+
+Use absolute paths for STACK and BUSYBOX, with Bash or another compatible shell.
+The default topology is eleven sparse virtual members of decimal 4 TB each;
+use `--member-bytes 536870912` for the smaller debug topology. The 96 MiB
+source is separate and read-only. The target pool checks are healthy creation,
+unsafe sync and read-only refusal, abrupt guest interruption, durable resume
+across a changed mount device number, quota exhaustion, rejection of a pool
+member as source, degraded one- and two-member operation (existing image
+remains readable but new guarded writes are refused), scrub, and refusal to
+import with three members missing. A healthy local pool is required for new
+or resumed guarded writes; no pool manipulation is performed by Unearth.
+
+This qualifies the actual TrueNAS storage kernel and OpenZFS components with
+generated virtual disks. It is not a full installation of the TrueNAS
+appliance: the middleware, management UI, SMB on that appliance, physical HBA,
+USB bridge, drive firmware and actual power-loss behavior are not exercised.
+A full appliance VM needs at least the vendor's recommended 8 GiB of guest
+RAM and a separate boot disk. For that follow-up, install the pinned TrueNAS
+ISO into a disposable VM, create its pool exclusively from newly generated
+virtual disks, disable network exposure except an isolated test client, and
+repeat the acquisition, resume, import, quota and data verification checks
+using the same fixture hashes. Never run pool creation, offline or failure
+injection commands on a production appliance.

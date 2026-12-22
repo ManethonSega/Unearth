@@ -4,6 +4,45 @@
 
 [Results on main](#verification-on-main) · [Changes since 0.4.1](#changes-since-upstream-041) · [Imaging guide](README.md#image-a-failing-drive-first-recommended) · [ext4 recovery guide](README.md#review-unverified-ext4-metadata-candidates) · [Remaining limits](#remaining-limits)
 
+## Stages F to J candidate
+
+The 22 December 2026 virtual-hardware candidate is separate from the
+verified main history below. It adds Linux native-sector alignment, USB
+transport qualification, kernel durable-write replay, and guarded local
+OpenZFS destination support. [Test procedures and limits](tests/imaging/README.md#stages-f-to-j-virtual-hardware-laboratory).
+
+| Stage | Local qualification |
+| --- | --- |
+| F, capacity and sector geometry | The full 1 GB file and end ranges at 128 GB, 1 TB, 4 TB and 8 TB passed initial copy and resume. Three additional 192 MiB 4 TB source ranges (beginning, crossing 2 TiB and end) passed abrupt exit, tail cleanup, byte comparison and committed-data tamper refusal. Native-sector range tests passed. |
+| G, USB transport | Six QEMU checks passed: BOT with hidden identity (guard refused, fresh copy exact), 4Kn alignment refusal, UAS disconnect, wrong disk refusal, replug on a new port, and SHA-256 copy/resume of the final 8 MiB of a 4 TB 4Kn virtual disk. |
+| H, storage power-loss model | Kernel dm-log-writes replay of the initial and first periodic durable marks passed. The first copied 96 MiB, the second only the final 32 MiB; both outputs matched the complete original and the source was unchanged. |
+| I, RAIDZ2/ZFS | A private 11-member RAIDZ2 pool using virtual drives passed guarded acquisition and the safety controls described below. An initial run used 512 MiB members, followed by a qualification using 4 TB sparse virtual members. |
+| J, TrueNAS storage stack | The exact production kernel and OpenZFS components distributed for TrueNAS SCALE 25.10.2 were extracted from seven package files verified against the release's SHA-256 manifest. The same RAIDZ2 tests ran on this stack, not a generic Linux substitute. Full installed-appliance qualification is outstanding. |
+
+On the 11 × 4 TB virtual run, a guest was killed after the first 64 MiB
+checkpoint. After importing the pool and remounting the dataset, its Linux
+mount device number changed from 23 to 24. The saved image resumed with
+31.88 MiB sparse plus 128 KiB copied and matched the independent SHA-256
+of the complete 96 MiB source. A 16 MiB dataset quota produced EDQUOT;
+a pool member used as input was refused by the exclusive read-only open.
+Unsafe sync and read-only dataset settings were rejected before image/map
+creation. One and two offline vdev members did not change the existing
+image or map and blocked further guarded acquisition. Bringing members
+online and scrubbing reported 0 bytes repaired and 0 errors; the image
+still matched. Removing three members made the pool UNAVAIL with
+insufficient replicas and prevented import. No source bytes changed.
+
+The full local Rust suite passed **576 tests**, including the documentation
+test, with zero failures or ignored tests. Formatting, stable Clippy,
+Rust 1.89 all-target checks and the optimized build passed. An independent
+data-protection review identified and closed pre-write destination checking,
+topology completeness and alias identity issues. The review also checked
+persistent ZFS output identity and native sector validation.
+
+This does not qualify 4 TB sequential physical-media throughput or full
+logical-pool capacity, real USB bridge firmware, or physical power loss.
+Stage K was not started.
+
 ## Verification on main
 
 ### PR #12 verification
@@ -238,7 +277,7 @@ These are historical results from the [first repair qualification](https://githu
 
 - An ext4 journal name depends on surviving, valid metadata for the file and a reachable directory. Verify exported content against a known original hash or another independent reference when available. An explicit inspection export can contain overwritten bytes.
 - File resume requires the original unchanged input and matching saved state. Windows can migrate valid V1 and legacy V2 carving checkpoints. A replay verifies the saved results but cannot establish the history of the entire disk. Whole-disk resume on Linux and Windows requires `--guarded-device` and an explicit map from the first run. Ordinary raw-device reads cannot resume.
-- Qualification covered generated images, public benchmarks and virtual disks. Hardware testing is still needed for physical USB adapters, actual power loss and full multi-terabyte copying. Guarded Linux device resume requires simple separate local storage. RAID and ZFS destinations remain unqualified. The Windows disk tests use virtual media.
+- Qualification covered generated images, public benchmarks and virtual disks. Hardware testing is still needed for physical USB adapters, actual power loss and full multi-terabyte copying. The Stages F to J candidate extends guarded Linux device resume to healthy local ZFS pools with provable independent physical member paths. Arbitrary RAID, layered and remote storage remain unqualified. The Windows disk tests use virtual media.
 
 
 ## Metadata-only overwrite handling

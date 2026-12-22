@@ -1,6 +1,7 @@
 //! Opt-in Linux whole-disk resume. The default raw-device path never
 //! interprets a path, USB port, or capacity alone as persistent identity.
 use super::*;
+pub(super) mod zfs;
 use crate::hash::{digest, to_hex};
 use rustix::fs::{major, minor};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
@@ -23,32 +24,72 @@ fn direct_disk(path: &Path) -> Result<&Path> {
     Ok(disk)
 }
 
-fn destination(path: &Path, source: &Path, new: bool) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let meta = fs::metadata(parent).context("use an existing destination directory")?;
-    let backing = sys_path(meta.dev())?;
-    let dest = direct_disk(&backing)?;
+fn independent(dest: &Path, source: &Path) -> Result<()> {
     if dest == source {
         bail!("destination shares the source disk");
     }
     // A partition or alternate path to the same SCSI LUN must also fail.
-    if dest.join("device/wwid").try_exists()?
-        && field(dest, "device/wwid")? == field(source, "device/wwid")?
-    {
-        bail!("destination has the source WWID");
+    let source_id = field(source, "device/wwid")?;
+    let mut identified = false;
+    for name in ["device/wwid", "wwid"] {
+        if dest.join(name).try_exists()? {
+            let id = field(dest, name)?;
+            if id.eq_ignore_ascii_case(&source_id) {
+                bail!("destination has the source WWID");
+            }
+            identified |= valid_wwid(&id.to_ascii_lowercase());
+        }
     }
+    // A SCSI destination may be another path to the same LUN. An
+    // unrelated identifier scheme cannot establish distinct NAA identity.
+    if dest.join("device/type").try_exists()? && !identified {
+        bail!("destination SCSI identity is unavailable");
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Destination {
+    dev: u64,
+    ino: u64,
+    topology: String,
+}
+
+fn destination(path: &Path, source: &Path, new: Option<bool>) -> Result<Destination> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = File::open(parent).context("use an existing destination directory")?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() {
+        bail!("use an existing destination directory");
+    }
+    let topology = if let Some(dataset) = zfs::dataset(&dir)? {
+        zfs::topology(&dataset, source)?
+    } else {
+        let backing = sys_path(meta.dev())?;
+        let dest = direct_disk(&backing)?;
+        independent(dest, source)?;
+        let seq: u64 = field(dest, "diskseq")?.parse()?;
+        if seq == 0 {
+            bail!("unavailable destination disk generation");
+        }
+        format!("{backing:?}:{seq}")
+    };
     match fs::symlink_metadata(path) {
-        Ok(m) if new || !m.is_file() || m.nlink() != 1 || m.dev() != meta.dev() => {
+        Ok(m) if new == Some(true) || !m.is_file() || m.nlink() != 1 || m.dev() != meta.dev() => {
             bail!("guarded imaging needs new paths or single-link regular files on resume")
         }
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && new => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && new != Some(false) => {}
         Err(e) => return Err(e.into()),
     }
-    Ok(())
+    Ok(Destination {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        topology,
+    })
 }
 
 fn field(disk: &Path, name: &str) -> Result<String> {
@@ -72,7 +113,7 @@ fn valid_wwid(s: &str) -> bool {
         && id[1..].bytes().any(|b| b != b'0')
 }
 
-fn hardware(disk: &Path, size: u64) -> Result<(String, u64)> {
+fn hardware(disk: &Path, size: u64) -> Result<(String, u64, u64)> {
     if field(disk, "ro")? != "1"
         || field(disk, "device/state")? != "running"
         || field(disk, "device/type")? != "0"
@@ -116,13 +157,30 @@ fn hardware(disk: &Path, size: u64) -> Result<(String, u64)> {
         "{id}\n{vendor}\n{model}\n{}\n{size}:{logical}:{physical}",
         to_hex(&digest(&serial))
     );
-    Ok((to_hex(&digest(id.as_bytes())), seq))
+    Ok((to_hex(&digest(id.as_bytes())), seq, logical))
 }
 
 // Read only discriminating samples. Never replace an unreadable fingerprint
 // with zeros or assume the disk matches merely because it has the same size.
 fn samples(file: &File, size: u64) -> Result<String> {
     media_samples(size, |offset, buf| Ok(file.read_exact_at(buf, offset)?))
+}
+
+// Guarded acquisitions must not issue smaller retry reads than the disk's
+// logical sector or silently clamp a requested end beyond the device.
+fn aligned_range(opts: &ImageOptions, size: u64, logical: u64) -> Result<()> {
+    let end = opts.end.unwrap_or(size);
+    if end > size
+        || opts.start >= end
+        || !end.is_multiple_of(logical)
+        || !opts.start.is_multiple_of(logical)
+        || opts.sector_size < logical
+        || opts.sector_size > IMAGE_CHUNK as u64
+        || !opts.sector_size.is_multiple_of(logical)
+    {
+        bail!("use disk-aligned offsets and --sector-size {logical}");
+    }
+    Ok(())
 }
 
 /// Verify identity and topology before creating output or accepting a map.
@@ -145,29 +203,43 @@ pub fn image_device(
         bail!("use a whole disk, not a partition");
     }
     let live = hardware(&disk, src.size)?;
+    aligned_range(opts, src.size, live.2)?;
     // A duplicated bridge identifier is ambiguous even if one of the
     // currently attached devices happens to have different content.
     let id = field(&disk, "device/wwid")?;
     for entry in fs::read_dir("/sys/block")? {
         let other = entry?.path();
         if other.join("device/wwid").try_exists()?
-            && field(&other, "device/wwid")? == id
+            && field(&other, "device/wwid")?.eq_ignore_ascii_case(&id)
             && fs::canonicalize(&other)? != disk
         {
             bail!("duplicate source WWID");
         }
     }
-    destination(&opts.output, &disk, !opts.resume)?;
-    destination(map, &disk, !opts.resume)?;
-    if let Some(path) = summary {
-        destination(path, &disk, true)?;
+    let output_destination = destination(&opts.output, &disk, Some(!opts.resume))?;
+    let map_destination = destination(map, &disk, Some(!opts.resume))?;
+    let summary_destination = if let Some(path) = summary {
+        let stamp = destination(path, &disk, Some(true))?;
         check_distinct_paths(path, &opts.output)?;
         check_distinct_paths(path, map)?;
-    }
+        Some(stamp)
+    } else {
+        None
+    };
     let fingerprint = samples(src.file(), src.size)?;
     let check = |verify_samples: bool| {
         if hardware(&disk, src.size)? != live {
             bail!("source disconnected or changed during imaging");
+        }
+        if destination(&opts.output, &disk, None)? != output_destination
+            || destination(map, &disk, None)? != map_destination
+            || summary
+                .zip(summary_destination.as_ref())
+                .is_some_and(|(path, original)| {
+                    !destination(path, &disk, None).is_ok_and(|s| &s == original)
+                })
+        {
+            bail!("destination topology changed during imaging");
         }
         if verify_samples && samples(src.file(), src.size)? != fingerprint {
             bail!("source content changed before checkpoint");
@@ -187,6 +259,49 @@ pub fn image_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_destination_aliases_and_missing_scsi_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        fs::create_dir_all(source.join("device")).unwrap();
+        fs::create_dir_all(target.join("device")).unwrap();
+        fs::write(source.join("device/wwid"), "naa.5000123456789abc").unwrap();
+        fs::write(target.join("device/type"), "0").unwrap();
+        assert!(independent(&source, &source).is_err());
+        assert!(independent(&target, &source).is_err());
+        fs::write(target.join("device/wwid"), "t10.unproven").unwrap();
+        assert!(independent(&target, &source).is_err());
+        fs::write(target.join("device/wwid"), "naa.5000123456789ABC").unwrap();
+        assert!(independent(&target, &source).is_err());
+        fs::write(target.join("device/wwid"), "naa.5000123456789def").unwrap();
+        assert!(independent(&target, &source).is_ok());
+    }
+
+    #[test]
+    fn guarded_ranges_follow_logical_sectors_at_four_tb() {
+        let size = 4_000_000_000_000;
+        for logical in [512, 4096] {
+            let mut opts = ImageOptions {
+                start: size - 64 * 1024,
+                end: Some(size),
+                sector_size: logical,
+                ..Default::default()
+            };
+            assert!(aligned_range(&opts, size, logical).is_ok());
+            opts.start += 1;
+            assert!(aligned_range(&opts, size, logical).is_err());
+            opts.start -= 1;
+            opts.end = Some(size + logical);
+            assert!(aligned_range(&opts, size, logical).is_err());
+            opts.end = Some(size);
+            opts.sector_size = logical / 2;
+            assert!(aligned_range(&opts, size, logical).is_err());
+            opts.sector_size = IMAGE_CHUNK as u64 + logical;
+            assert!(aligned_range(&opts, size, logical).is_err());
+        }
+    }
+
     #[test]
     fn refuses_ambiguous_identifiers() {
         for value in [
