@@ -1,26 +1,54 @@
-# Xel Unearth fork status
+# Unearth fork status
 
-Updated 22 December 2026.
+**22 December 2026 · [PR #12](https://github.com/ManethonSega/Unearth/pull/12) is on `main`.** Windows V3 now works across more storage types, guarded whole-disk input is available on Windows, and valid V1 and older V2 Windows carving checkpoints can migrate on resume. Windows V2 imaging checks now catch changes hidden by identical timestamps.
 
-[PR #9](https://github.com/ManethonSega/Unearth/pull/9) and
-[PR #10](https://github.com/ManethonSega/Unearth/pull/10) are merged into
-`main`. See [verification on main](#verification-on-main) for the latest
-results and [imaging changes](#imaging-changes-after-pr-8) for the design.
+[Results on main](#verification-on-main) · [Changes since 0.4.1](#changes-since-upstream-041) · [Imaging guide](README.md#image-a-failing-drive-first-recommended) · [ext4 recovery guide](README.md#review-unverified-ext4-metadata-candidates) · [Remaining limits](#remaining-limits)
 
-The fork's `main` includes the standalone repairs developed from Unearth 0.4.1
-and the later upstream updates that were already on `main`. The installer builds
-from `main` by default. The original qualification commit remains available for
-reference. The fork has no published GitHub release. This work remains isolated
-from Xel USB Importer.
+## Verification on main
 
-- [Upstream 0.4.1 baseline](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686)
-- [Verified code on main `e096877`](https://github.com/ManethonSega/Unearth/commit/e096877504672f54e729a24ac603e22ebfc6c653)
-- [PR #9 merge `d95c8b5`](https://github.com/ManethonSega/Unearth/commit/d95c8b579df2993c6d9866f358914743f12b29b1)
-- [Metadata-only overwrite handling](#metadata-only-overwrite-handling)
-- [Reference-backed recovery milestone `83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6c08fdacb3819e3114554a2dfed47b57)
-- [Original repair qualification commit `3d231b3`](https://github.com/ManethonSega/Unearth/commit/3d231b3055cf9c1966da67339dbf91ff9aac27e8)
-- [Changes from 0.4.1 through PR #4](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...83e7da2e6c08fdacb3819e3114554a2dfed47b57)
-- [Installation from main](README.md#install-the-unearth-fork)
+### PR #12 verification
+
+The merge [`d9560f2`](https://github.com/ManethonSega/Unearth/commit/d9560f299ef8f97bded1b89c47fcf01941e92d6b) retained all three PR commits. Its tree matched the tested head [`85cf6df`](https://github.com/ManethonSega/Unearth/commit/85cf6df7e47ba5652db5d9d0e0b4aa2c8ecd5fdc) exactly. The results below come from that merge. Counts overlap across platforms and toolchains.
+
+| Post-merge check | Evidence |
+| --- | --- |
+| [Linux CI](https://github.com/ManethonSega/Unearth/actions/runs/51031408436) | 572 instrumented tests passed with zero failures or ignored tests. Formatting, Clippy with warnings denied and the heap example check passed. The separate local run passed 573 tests including the documentation test. The optimized build succeeded. |
+| [Native Windows](https://github.com/ManethonSega/Unearth/actions/runs/51031408592/job/157556108494) | Windows Server 2022 x64 MSVC passed 577 stable tests and Clippy. Rust 1.89 passed all 28 imaging tests. Each run had zero failures and zero ignored tests. |
+| [Windows storage](https://github.com/ManethonSega/Unearth/actions/runs/51031408592/job/157556107795) | FAT32, exFAT, ReFS and loopback SMB each passed copy, resume, committed-byte tamper refusal, abrupt exits before and after the periodic checkpoint, unchanged V2 resume and stale V2 refusal. The same-timestamp tests changed copied bytes, bad-sector holes and the unwritten tail separately. |
+| [Guarded Windows disk](https://github.com/ManethonSega/Unearth/actions/runs/51031408592/job/157556107795) | The writable VHDX was refused before image or map creation. After a read-only remount, an 8 MiB range matched an independently calculated SHA-256 on first copy and resume. |
+| [Kernel-created ext4 journal](https://github.com/ManethonSega/Unearth/actions/runs/51031408293) | All 11 cases passed. Explicit inspection recovered the wiped filename `journal.txt` and 8,192 matching bytes. Both intact and overwritten free-block controls were report-only under default settings. |
+| [Independent ext4 correlation](https://github.com/ManethonSega/Unearth/actions/runs/51031408293) | Ten generated cases passed, with five exact exports and five refusals. The separate NIST DFR-01 reference matched all 712 bytes of `Botein.txt`. Duplicate, allocated and erased controls produced no export. Source hashes stayed unchanged. |
+| [Original metadata-only benchmark](#metadata-only-overwrite-handling) | Overwrite protection and reporting passed. The original positive recovery check still fails and the strict benchmark exits 2. A reference can confirm the candidate bytes, while the original extent and deletion history remain unknown. |
+
+**Why the V2 checks changed.** The [first expanded storage run](https://github.com/ManethonSega/Unearth/actions/runs/51029084830/job/157548182178) reproduced stale-output acceptance on FAT32 and exFAT. The output changed within one timestamp interval. Windows keeps the V2 map format and stamp checks, compares readable committed bytes with the protected source and requires zeros in unreadable regions and the unwritten tail. A mismatch stops the job before the image or map is modified.
+
+**Carving migration.** The native tests reconstruct a V1 file-count stop and a V2 key based on size and timestamps. They cover incorrect ranges, traversal names, altered digests, truncation, changed exports, a different same-stamp input and cancellation. The V1 reader reconstructs the next signature position from a read-only replay because the original writer could save the start of the chunk. After verification, the new checkpoint binds the canonical path, volume serial and file ID. The first resume can reread substantial data. Keep the original source unchanged.
+
+**Command checks.** The four [imaging](README.md#image-a-failing-drive-first-recommended) and [carving](README.md#resume-a-carving-scan) commands for a fresh job and its resume ran on a generated 9 MiB image. Source and copy hashes matched, and both planted JPEGs were byte-exact with no duplicate exports. [Native fixture procedure](tests/imaging/README.md#native-windows)
+
+## Changes since upstream 0.4.1
+
+The baseline is [MarcelRoozekrans/Unearth 0.4.1](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686). It already had file carving, sparse imaging, retries, filesystem-aware recovery, journaled inode lookup, partition discovery, triage and an MCP server. The fork retains those capabilities. [Compare the baseline with PR #12](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...d9560f299ef8f97bded1b89c47fcf01941e92d6b).
+
+| Milestone | Changes in the fork |
+| --- | --- |
+| [Initial ext4 work](https://github.com/ManethonSega/Unearth/commit/4cb5603862a196441a95fe9b7ce4bfa5140f79e1), [PR #1](https://github.com/ManethonSega/Unearth/pull/1) and [PR #2](https://github.com/ManethonSega/Unearth/pull/2) | Recorded the initial findings and added independent benchmark fixtures, unverified candidate reporting and recovery of wiped names from committed JBD2 v3 directory records. Fixed four-byte directory record alignment, optional UUID tag handling and checks for matching inode generations and allocation state. |
+| [Source and output repairs](https://github.com/ManethonSega/Unearth/commit/3d231b3055cf9c1966da67339dbf91ff9aac27e8) | Added alias protection, image locking, strict map range and identity checks, checksummed scan state and saved-export validation. Carving and FAT, exFAT and NTFS extraction stage files to avoid publishing incomplete data or replacing existing names. Reports use the actual published paths. |
+| [Installation](README.md#install-the-unearth-fork) and [PR #3](https://github.com/ManethonSega/Unearth/pull/3) | Pointed plugin metadata and installer at this fork. The installer builds `main` by default, accepts a pinned `UNEARTH_REF` and supports explicit fork release tags. Release automation skips publishing steps when bot credentials are absent. |
+| [Supervised reads](#earlier-correlation-and-byte-broker-qualification) and [PR #4](https://github.com/ManethonSega/Unearth/pull/4) | Added a Linux socket reader restricted to a selected slice, a 64 KiB cache and a search of initialized free blocks. Replaced inferred names and lengths with a unique, independently referenced path, size and digest match. One 192 MiB sparse fixture used 84% fewer transferred bytes. |
+| [PR #5](https://github.com/ManethonSega/Unearth/pull/5), [PR #6](https://github.com/ManethonSega/Unearth/pull/6) and [PR #7](https://github.com/ManethonSega/Unearth/pull/7) | Documented the reference format and changed uncertain metadata exports to report-only by default. Added explicit inspection controls, separate candidate counts and status reporting in the CLI and MCP. Fully unwritten extents still produce logical zeros. |
+| [PR #8](https://github.com/ManethonSega/Unearth/pull/8) | Added V3 crash recovery with an initial durable checkpoint, per-span SHA-256, tail repair and bounded retry replay. Fixed escaped Unicode pairs in JSON and MCP and addressed Rust 1.89 lint findings. |
+| [PR #9](https://github.com/ManethonSega/Unearth/pull/9) | Added incremental checkpoint records, alternating headers, compaction, private Unix images, guarded Linux SCSI resume, exclusive map ownership, summary protection and QEMU interruption and disk-swap tests. |
+| [PR #10](https://github.com/ManethonSega/Unearth/pull/10) and [PR #11](https://github.com/ManethonSega/Unearth/pull/11) | Added native Windows NTFS V3, file identity and sharing checks, write-through map replacement, Windows scan identity and path handling, MSVC CI and a summary of verified improvements on the homepage. |
+| [PR #12](https://github.com/ManethonSega/Unearth/pull/12) | Extended Windows storage support to removable and network volumes, checked 128-bit ReFS IDs, added guarded whole-disk imaging, migrated older scans including ZIP and OLE subtypes and closed the V2 timestamp collision. |
+
+**Build identity.** The package still identifies itself as `0.4.1`. The [installer](README.md#install-the-unearth-fork) builds the fork independently of Xel USB Importer. To reproduce the tested code on Linux or macOS from a trusted checkout, pin the merge commit.
+
+```sh
+UNEARTH_REF=d9560f299ef8f97bded1b89c47fcf01941e92d6b sh install.sh
+```
+
+**Upstream maintenance.** The comparison also includes [later upstream changes](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...4a5e7b91217753a37ce7f3c6e1db34d709c8e28b) to dependencies, benchmarks, coverage reporting, release configuration and contributor guidance. These are separate from the fork's recovery changes.
 
 ## Findings and repairs
 
@@ -56,6 +84,8 @@ from Xel USB Importer.
 
 ### Stage E Windows imaging
 
+PR #10 introduced V3 on fixed NTFS storage. PR #12 expanded it to the storage types and device checks listed [above](#pr-12-verification).
+
 Windows v3 uses volume and handle identity, source sharing, verified
 committed content, a separate map claim and write-through replacement.
 The portable implementation accepts removable and network storage and
@@ -73,6 +103,8 @@ collisions on FAT32 and exFAT. MCP test requests JSON-encode Windows paths.
 The historical PR #8 results below predate these changes.
 
 ## PR #8 crash resume and Unicode
+
+This section records the original PR #8 behavior. See [current Windows and Linux support](#verification-on-main) for subsequent changes.
 
 - Imaging v3 uses an initial durable map, 64 MiB SHA-256 span hashes, source
   stamps and stable Unix destination identities. Resume verifies committed
@@ -126,9 +158,11 @@ assumes a trusted local map and no non-cooperating concurrent writers.
 See the [imaging instructions](README.md#image-a-failing-drive-first-recommended) and the regression tests in
 `src/image/checkpoint.rs`, `src/json.rs` and `tests/mcp_test.rs`.
 
-## Verification on main
+## Historical verification on main
 
 ### PR #9 and PR #10
+
+[PR #9 merge `d95c8b5`](https://github.com/ManethonSega/Unearth/commit/d95c8b579df2993c6d9866f358914743f12b29b1)
 
 On 22 December 2026 the fork merged [incremental checkpoints and guarded
 Linux resume](https://github.com/ManethonSega/Unearth/pull/9) first, then
@@ -179,6 +213,8 @@ Source hashes stayed unchanged across the tested images. See the
 
 ### Earlier verification on main
 
+[Changes from 0.4.1 through PR #4](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...83e7da2e6c08fdacb3819e3114554a2dfed47b57)
+
 These results record [PR #4](https://github.com/ManethonSega/Unearth/pull/4) on [`83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6c08fdacb3819e3114554a2dfed47b57), before PR #6 changed the default export policy.
 
 | Check | Result |
@@ -191,6 +227,8 @@ These results record [PR #4](https://github.com/ManethonSega/Unearth/pull/4) on 
 
 ## Original repair qualification
 
+These are historical results from the [first repair qualification](https://github.com/ManethonSega/Unearth/commit/3d231b3055cf9c1966da67339dbf91ff9aac27e8). PR #6 later changed which ext4 candidates are exported by default.
+
 - **Full CI.** 554 tests passed with zero failures or ignored tests. Formatting, Clippy and the memory profiling example check passed. [GitHub Actions run](https://github.com/ManethonSega/Unearth/actions/runs/50851957402)
 - **Kernel ext4 journal fixtures.** All nine cases passed and every input image hash stayed unchanged. On the unmodified kernel-created fixture, the live directory entry had been wiped. Unearth exported `journal.txt` with its original name and all 8,192 bytes matched the known fixture payload. The controls covered retained and conflicting names, overwritten free blocks, allocated blocks, a missing journal, a missing commit, a corrupted journal directory block and an inode-generation mismatch. [Qualification run](https://github.com/ManethonSega/Unearth/actions/runs/50851957425)
 - **Original benchmark.** The updated reporting check passed. The earlier adoption gate remains unmet. The NIST case produced no `Botein.txt` payload, and the overwritten free-block case still exported an unverified candidate. [Benchmark and qualification logs](https://github.com/ManethonSega/Unearth/actions/runs/50851957425)
@@ -199,7 +237,7 @@ These results record [PR #4](https://github.com/ManethonSega/Unearth/pull/4) on 
 ## Remaining limits
 
 - An ext4 journal name depends on surviving, valid metadata for the file and a reachable directory. Verify exported content against a known original hash or another independent reference when available. An explicit inspection export can contain overwritten bytes.
-- Automatic resume requires an unchanged, identifiable regular-file source and a supported checkpoint. v2 maps retain strict output-stamp validation. Legacy checkpoints and ordinary raw-device reads require a fresh run. Only guarded Linux imaging started with an explicit map supports device resume.
+- File resume requires the original unchanged input and matching saved state. Windows can migrate valid V1 and legacy V2 carving checkpoints. A replay verifies the saved results but cannot establish the history of the entire disk. Whole-disk resume on Linux and Windows requires `--guarded-device` and an explicit map from the first run. Ordinary raw-device reads cannot resume.
 - Qualification covered generated images, public benchmarks and virtual disks. Hardware testing is still needed for physical USB adapters, actual power loss and full multi-terabyte copying. Guarded Linux device resume requires simple separate local storage. RAID and ZFS destinations remain unqualified. The Windows disk tests use virtual media.
 
 
@@ -257,7 +295,7 @@ exit and final checks before accepting output. A 50 ms poll is not a guaranteed
 revocation deadline. Unit test covers aligned/unaligned, repeated, cross-page,
 short-tail, direct bypass and failed-refill behavior.
 
-Final exact candidate commit `42531215e68450bb10534649e7713d43fcafa2f8`:
+The following results apply to the early candidate `42531215e68450bb10534649e7713d43fcafa2f8`, before PR #4 and PR #6.
 [full CI 50884052583](https://github.com/ManethonSega/Unearth/actions/runs/50884052583)
 passed formatting, deny-warnings Clippy, coverage test job and heap example
 Clippy. Fresh local Rust 1.89 suite: 556 passed, zero failed/ignored; Rust 1.89
