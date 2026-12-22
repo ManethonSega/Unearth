@@ -6,40 +6,50 @@
 
 Unearth is a read-only Rust toolkit for imaging damaged media, recovering deleted files and finding lost partitions. This fork builds on Unearth 0.4.1. **Write images, maps and recovered files to a separate disk.**
 
-[Install this fork](#install-the-unearth-fork) · [Create or resume an image](#image-a-failing-drive-first-recommended) · [Recover ext4 files](#review-unverified-ext4-metadata-candidates) · [Verification history](FORK_STATUS.md#verification-on-main)
+[Install this fork](#install-the-unearth-fork) · [Create or resume an image](#image-a-failing-drive-first-recommended) · [Recover ext4 files](#review-unverified-ext4-metadata-candidates) · [Compare with 0.4.1](#what-this-fork-changes-from-unearth-041) · [Verification history](FORK_STATUS.md#verification-on-main)
 
 ## What's new on main
 
-**22 December 2026** · [PR #9](https://github.com/ManethonSega/Unearth/pull/9) and [PR #10](https://github.com/ManethonSega/Unearth/pull/10) bring incremental checkpoints, guarded Linux device resume and native Windows NTFS support to `main`.
+**22 December 2026 · [PR #12](https://github.com/ManethonSega/Unearth/pull/12) merged and verified.** Windows users can resume imaging on more storage types and continue older file carving jobs without exporting the same files twice.
 
-| Area | What changed and when it matters |
-| --- | --- |
-| Crash recovery | [V3 imaging](#image-a-failing-drive-first-recommended) saves an initial checkpoint before copying. After an interruption, `--resume` checks the source, destination, range and SHA-256 hashes of committed 64 MiB spans. It clears and recopies only the uncommitted tail. A retry log protects partially written repairs to bad sectors. |
-| Checkpoint performance | Sequential copies append digest records, alternate between two checksummed headers and periodically compact the map. A torn header can fall back to the previous valid commit. Corrupt committed records stop resume. Older v3 snapshots remain readable. V2 maps retain their original stamp checks. |
-| Linux whole disks | Add `--guarded-device --map FILE` from the first run for an eligible unmounted, kernel read-only SCSI disk. Unearth checks exclusive access, hardware identity, geometry, nine content samples and separate destination storage. A matching disk can resume after its device name changes. Missing, duplicate or conflicting evidence stops the operation. |
-| Windows imaging | V3 now checks storage capabilities across fixed, removable and network volumes, including NTFS, ReFS, FAT32, exFAT and SMB. ReFS uses 128-bit file IDs. For an already read-only whole disk, use [guarded imaging](#image-a-failing-drive-first-recommended). |
-| Windows scan compatibility | Use the original carving command with `--resume`. Unearth checks V1 and older V2 scan records and exported files against a read-only replay, upgrades the checkpoint and continues without duplicating exports. V2 imaging maps keep their original checks. |
-| Source and export protection | Imaging checks output and sidecar aliases and locks the image. New Unix images are private. Guarded Linux jobs protect the map and refuse to replace a summary. FAT, exFAT and NTFS discard incomplete exports after a short read. |
-| Deleted ext4 names | A valid, committed journal transaction can restore a wiped filename when the directory and inode evidence agree. Ambiguous names and currently allocated data extents are skipped. |
-| Overwritten ext4 data | [Free-block candidates](#review-unverified-ext4-metadata-candidates) are report-only by default. `--export-unverified-ext4` saves their current bytes for inspection. They remain `unverified` with `recovered: false`. Fully unwritten extents can still export as logical zeros. |
-| Missing ext4 block maps | [Reference-backed recovery](#reference-backed-ext4-recovery) requires a trusted relative path, exact size and SHA-256. It rejects duplicate, allocated and mismatched candidates. The search covers eligible single-block text files on clean ext4 volumes up to 512 MiB. |
-| Scan efficiency | The [supervised Linux reader](FORK_STATUS.md#earlier-correlation-and-byte-broker-qualification) caches a 64 KiB page. The ext4 search skips uninitialized block groups and reuses its buffer. One 192 MiB sparse fixture required 84% fewer transferred bytes. |
-| MCP and installation | Escaped Unicode pairs, including emoji, now decode correctly. Invalid pairs are rejected. MCP tests encode Windows paths correctly. The installer builds this fork's `main` by default. BeFS and ext4 lint repairs preserve Rust 1.89 support. |
+- **Imaging on Windows.** V3 checks each volume and file handle. It supports fixed, removable and network storage with the required identity and locking features. Tests covered NTFS, FAT32, exFAT, ReFS and loopback SMB. ReFS uses the full 128-bit file ID.
+- **Whole disks.** Start with `--guarded-device --map FILE` and use both options again with `--resume`. Windows requires a uniquely identified, read-only disk and refuses boot and system disks. [Check the Linux and Windows requirements before imaging](#image-a-failing-drive-first-recommended).
+- **[Older Windows scans](#resume-a-carving-scan).** Repeat the original scan with `--resume`. Unearth replays saved progress without writing files, checks existing exports and upgrades valid V1 and older V2 checkpoints. It also handles V1 stops inside a chunk and preserves specific Office and archive extensions.
+- **Older Windows images.** V2 maps still work. FAT32 and exFAT can give two different writes the same timestamp. Unearth now checks the copied bytes, zero-filled bad regions and unwritten tail before continuing.
 
 ### Verified results and limits
 
-The merged code is [`e096877`](https://github.com/ManethonSega/Unearth/commit/e096877504672f54e729a24ac603e22ebfc6c653). Counts below are per suite. The suites overlap.
+Post-merge results for [`d9560f2`](https://github.com/ManethonSega/Unearth/commit/d9560f299ef8f97bded1b89c47fcf01941e92d6b). The suites overlap, so their counts should be read separately.
 
 | Check | Result |
 | --- | --- |
-| [Linux CI](https://github.com/ManethonSega/Unearth/actions/runs/51020572528) | 572 instrumented tests passed. Formatting, Clippy and the heap example passed. |
-| [Native Windows CI](https://github.com/ManethonSega/Unearth/actions/runs/51020572893) | Windows Server 2022 x64 MSVC on NTFS passed 572 stable tests and Clippy. All 25 imaging tests also passed on Rust 1.89. |
-| [ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/51020572900) | 11 kernel journal cases and 10 independent correlation cases passed. Explicit inspection recovered the wiped name `journal.txt` and all 8,192 bytes. Reference-backed `Botein.txt` matched all 712 bytes. Duplicate, allocated and erased controls produced no export. |
-| [Scale and interruption tests](tests/imaging/README.md) | A full 1 GB file, sparse end ranges through 8 TB, 119,209 simulated journal records and six QEMU checks passed. Near 4 TB, journal writes totaled 519 MB versus about 124 GB calculated for the old digest lines. This measures checkpoint traffic only. |
+| [Linux CI](https://github.com/ManethonSega/Unearth/actions/runs/51031408436) | **572 instrumented tests passed**. Formatting, Clippy and the heap example check passed. The local run passed **573** including the documentation test. |
+| [Native Windows](https://github.com/ManethonSega/Unearth/actions/runs/51031408592/job/157556108494) | **577 tests passed** on stable Rust with MSVC, including both checkpoint migrations. Clippy passed. Rust 1.89 passed all **28 imaging tests**. |
+| [Windows storage](https://github.com/ManethonSega/Unearth/actions/runs/51031408592/job/157556107795) | FAT32, exFAT, ReFS and SMB passed crash recovery, V2 compatibility and tamper checks. An 8 MiB range on a read-only virtual disk matched an independent SHA-256 before and after resume. Guarded imaging refused a writable disk. |
+| [ext4 recovery](https://github.com/ManethonSega/Unearth/actions/runs/51031408293) | **11 journal cases** and **10 correlation cases** passed. Explicit inspection restored the wiped name `journal.txt` and all 8,192 bytes. A trusted reference matched all 712 bytes of `Botein.txt`. Duplicate, allocated and erased controls produced no export. |
 
-**Metadata-only limitation.** The original metadata-only benchmark still cannot recover `Botein.txt` because both the file size and block map were erased. Its reference-backed match remains an unverified candidate. The overwrite protection check passes.
+**Recovery evidence.** The original metadata-only benchmark passes overwrite protection. It still cannot reconstruct `Botein.txt` because both the size and block map were erased. The reference-backed export stays `unverified`. [Full results](FORK_STATUS.md#verification-on-main)
 
-**Hardware limits.** The interruption tests used virtual disks. Full multi-terabyte copying, physical USB adapters, actual power loss and guarded imaging to RAID or ZFS still need hardware qualification. [See the test methods and scope](tests/imaging/README.md).
+**Earlier [scale and interruption tests](tests/imaging/README.md)** covered a full 1 GB file, sparse end ranges through 8 TB, 119,209 simulated journal records and six QEMU checks. At the 4 TB scale, journal writes totaled 519 MB versus about 124 GB calculated for the old V3 digest list. Full multi-terabyte copying, physical USB adapters, actual power loss and guarded imaging to RAID or ZFS still need hardware testing.
+
+### What this fork changes from Unearth 0.4.1
+
+[Original 0.4.1](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686) already included read-only access, sparse imaging, bad-sector retries, carving, undelete, journaled inode recovery and MCP. The table covers the changes since that release. [Milestones and evidence](FORK_STATUS.md#changes-since-upstream-041) · [Full code comparison](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...d9560f299ef8f97bded1b89c47fcf01941e92d6b)
+
+| Area | Original behavior | What this fork adds |
+| --- | --- | --- |
+| Source protection | An output or report could point back to the input. | Checks aliases among the source, image, maps, reports and summaries before writing. Locks the image, creates private Unix images and protects guarded maps and summaries. |
+| Imaging after a crash | The map recorded progress and bad regions without checking the committed image bytes. | V3 writes an initial checkpoint, binds the source, destination and range, verifies SHA-256 for 64 MiB spans and recopies only the uncommitted tail. A bounded retry log protects partially repaired sectors. |
+| Checkpoint cost | The original map had no per-span hashes. | Sequential copies append chained digests, alternate checksummed headers and compact the map periodically. An intact header can survive a torn update. Earlier V3 snapshots remain readable. |
+| Whole-disk resume | A device path and position could refer to different media after reconnection. | Guarded Linux SCSI and Windows whole-disk jobs check persistent identity, geometry and nine 64 KiB samples. Missing or conflicting evidence stops resume. |
+| Carving and duplicate files | V1 trusted a saved cursor. Generated names could collide with existing files. | Checks the input, options, output directory and saved hashes. Stages exports, avoids overwrites, restores duplicate tracking and resumes at the next signature position. |
+| FAT, exFAT and NTFS | A short read could leave a partial export. | Checks the length of each staged file and syncs it before publication. Reports the actual destination name and skips incomplete copies. |
+| Deleted ext4 names | Directory slack could lose a name even when the journal retained it. | Checks committed JBD2 v3 directory records and matching inode generations. Prefers validated journal names over stale entries and suppresses ambiguous paths. |
+| Overwritten ext4 data | A surviving map could make overwritten bytes look recovered. | [Reports uncertain free-block candidates](#review-unverified-ext4-metadata-candidates) by default. `--export-unverified-ext4` exports for inspection with `recovered: false`. Allocated extents are skipped. Fully unwritten extents yield logical zeros. |
+| Missing ext4 maps | No usable map meant no content match. | [Reference-backed recovery](#reference-backed-ext4-recovery) requires a unique free-block match to a trusted path, size and SHA-256. It covers eligible single-block `.txt` files on clean ext4 volumes up to 512 MiB. |
+| Supervised Linux reads | The parser normally opened a device or file directly. | An optional supervisor supplies bounded reads through a socket. The reader caches 64 KiB. Skipping uninitialized block groups and reusing a buffer reduced transfer volume by 84% on [one sparse fixture](FORK_STATUS.md#reference-backed-content-correlation). |
+| Reports and MCP | Reports did not distinguish these ext4 candidates. Escaped emoji could fail to parse. | Separates recovered, unverified and skipped results. Adds inspection controls, Windows path tests and JSON surrogate-pair decoding with rejection of malformed pairs. |
+| Installation and testing | The installer downloaded upstream releases. | [Builds this fork](#install-the-unearth-fork) by default and supports pinned revisions. Plugin links point here. Native Windows CI, ext4 benchmarks and interruption tests supplement Linux CI and Rust 1.89 checks. |
 
 ## Choosing a recovery method
 
@@ -411,12 +421,13 @@ It periodically replaces the journal with a compact snapshot. Keep using this
 version or newer to resume in-progress journals. Earlier v3 snapshots are
 still accepted. Other programs must leave the source, image and map alone.
 
-Existing v2 maps, and new maps on platforms/filesystems without the required
-identity, retain the strict timestamp-based resume checks. A changed output
-with a v2 map or an unsupported legacy map requires a fresh copy. By default
-raw devices can record progress but cannot resume. Validation failures
-preserve the existing image and map. The crash-recovery guarantee begins after
-the initial checkpoint is durable and depends on filesystem sync semantics.
+Existing V2 imaging maps keep strict stamp checks. Windows also verifies
+the bytes described below. An invalid map or changed committed output
+stops resume. Keep the existing files for inspection and use new paths
+for a fresh copy. Whole-disk resume requires `--guarded-device` and an
+explicit map from the first run on Linux or Windows. Crash recovery begins
+after the initial checkpoint is durable and depends on filesystem sync
+semantics.
 
 ```sh
 unearth image card.img copy.img --map copy.map
@@ -899,6 +910,8 @@ volume's free (unallocated) space**, skipping clusters still in use by live
 files — less noise and a faster scan. It reads the filesystem's allocation map
 (FAT, exFAT, ext2/3/4, NTFS, HFS+); when no map is available it carves the whole
 source and says so. It cannot be combined with `--resume`.
+
+### Resume a carving scan
 
 On Windows, `--resume` accepts V1 and legacy V2 carving checkpoints.
 V1 has no source key or checksum. Unearth reconstructs the original records
