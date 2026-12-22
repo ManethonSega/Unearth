@@ -243,14 +243,31 @@ impl Parser {
     }
 
     fn unicode_escape(&mut self) -> Result<char, String> {
+        let high = self.hex_code_unit()?;
+        let code = match high {
+            0xD800..=0xDBFF => {
+                if self.next() != Some('\\') || self.next() != Some('u') {
+                    return Err("missing low surrogate".to_string());
+                }
+                let low = self.hex_code_unit()?;
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return Err("invalid low surrogate".to_string());
+                }
+                0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+            }
+            _ => high,
+        };
+        char::from_u32(code).ok_or_else(|| "invalid unicode code point".to_string())
+    }
+
+    fn hex_code_unit(&mut self) -> Result<u32, String> {
         let mut code = 0u32;
         for _ in 0..4 {
             let c = self.next().ok_or("truncated \\u escape")?;
             let d = c.to_digit(16).ok_or("invalid \\u escape")?;
             code = code * 16 + d;
         }
-        // Surrogate pairs are not handled; map them to the replacement char.
-        char::from_u32(code).ok_or_else(|| "invalid unicode code point".to_string())
+        Ok(code)
     }
 
     fn array(&mut self) -> Result<Json, String> {
@@ -344,6 +361,32 @@ mod tests {
     fn unicode_escape() {
         let v = parse("\"\\u0041\\u00e9\"").unwrap();
         assert_eq!(v.as_str(), Some("Aé"));
+    }
+
+    #[test]
+    fn unicode_surrogate_pairs_and_invalid_escapes() {
+        for (escaped, decoded) in [
+            (r#""\ud83d\ude00""#, "😀"),
+            (r#""\uD800\uDC00""#, "\u{10000}"),
+            (r#""\uDBFF\uDFFF""#, "\u{10ffff}"),
+            (r#""a\ud834\udd1eb""#, "a𝄞b"),
+        ] {
+            let parsed = parse(escaped).unwrap();
+            assert_eq!(parsed.as_str(), Some(decoded));
+            assert_eq!(parse(&parsed.to_string()).unwrap(), parsed);
+        }
+        for malformed in [
+            r#""\ud83d""#,
+            r#""\ude00""#,
+            r#""\ude00\ud83d""#,
+            r#""\ud83d\u0041""#,
+            r#""\ud83d\ud83d""#,
+            r#""\ud83d\ude0""#,
+            r#""\ud83d\uxxxx""#,
+            r#""\ud83dX""#,
+        ] {
+            assert!(parse(malformed).is_err(), "{malformed}");
+        }
     }
 
     #[test]

@@ -59,14 +59,9 @@ fn rd_u32(b: &[u8], big_endian: bool) -> u32 {
 /// The byte order of a BeFS superblock at `hdr`, or `None` if `hdr` is not one.
 /// `Some(true)` is big-endian, `Some(false)` little-endian.
 fn byte_order(hdr: &[u8]) -> Option<bool> {
-    for big in [false, true] {
-        if rd_u32(&hdr[MAGIC1_OFFSET..], big) == MAGIC1
-            && rd_u32(&hdr[MAGIC2_OFFSET..], big) == MAGIC2
-        {
-            return Some(big);
-        }
-    }
-    None
+    [false, true].into_iter().find(|&big| {
+        rd_u32(&hdr[MAGIC1_OFFSET..], big) == MAGIC1 && rd_u32(&hdr[MAGIC2_OFFSET..], big) == MAGIC2
+    })
 }
 
 /// Does a BeFS superblock sit at `vol_offset`?

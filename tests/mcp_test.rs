@@ -46,6 +46,28 @@ fn tool_result(resp: &Json) -> Json {
 }
 
 #[test]
+fn escaped_unicode_filename_in_mcp_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("😀");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("file.txt"), b"content").unwrap();
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"triage","arguments":{{"dir":{}}}}}}}"#,
+        json::s(dir.to_string_lossy())
+            .to_string()
+            .replace('😀', r"\ud83d\ude00")
+    );
+    let response = session(&[&req]);
+    assert_eq!(
+        tool_result(&response[0])
+            .get("total_files")
+            .unwrap()
+            .as_u64(),
+        Some(1)
+    );
+}
+
+#[test]
 fn full_session_initializes_and_scans() {
     let tmp = tempfile::tempdir().unwrap();
     let img = tmp.path().join("disk.img");

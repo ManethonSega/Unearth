@@ -1,6 +1,9 @@
 # Xel Unearth fork status
 
-Updated 21 December 2026.
+Updated 22 December 2026.
+
+The crash-resume, Unicode and Rust 1.89 maintenance candidate extends the
+qualified main baseline described below. See [candidate review](#crash-resume-and-unicode-candidate).
 
 The fork's `main` includes the standalone repairs developed from Unearth 0.4.1
 and the later upstream updates that were already on `main`. The installer builds
@@ -27,6 +30,60 @@ from Xel USB Importer.
 | Repeated filename mentions could match unrelated text, and inferred lengths could include stale bytes or drop original trailing zero bytes. | Reference-backed ext4 recovery matches the original path, byte length, and SHA-256 against a unique free block. It skips uninitialized block groups and reuses a scan buffer. |
 | FAT, NTFS and exFAT could publish incomplete files. | A short read discards the staged file and records a skipped export. |
 | The installer could select upstream instead of the repaired fork. | The fork installer defaults to building `main` and accepts `UNEARTH_REF` to pin the qualified commit. |
+
+## Crash-resume and Unicode candidate
+
+- Imaging v3 uses an initial durable map, 64 MiB SHA-256 span hashes, source
+  stamps and stable Unix destination identities. Resume verifies committed
+  content before truncating and extending only the uncommitted tail.
+- Retry writes are journaled in the map with at most 4 MiB of redo bytes, scoped
+  to one hash span and to previously unreadable ranges. Replay verifies the
+  old committed digest with the pending ranges logically zeroed, restores the
+  durable bytes, verifies the written bytes, then publishes the new map.
+- JSON decodes valid escaped UTF-16 surrogate pairs into Unicode scalars and
+  rejects invalid pairs. Rust 1.89 Clippy findings in BeFS and ext4 are repaired
+  without changing their predicates.
+- v2 maps retain their strict original semantics. New maps fall back to v2
+  without a suitable destination identity. Raw-media resume, hostile
+  concurrent writers or authenticated maps, physical power-cut behavior,
+  Windows v3 support and multi-TiB qualification remain outside this result.
+
+### Local candidate verification (22 December 2026)
+
+| Check | Result |
+| --- | --- |
+| Rust 1.89.0 regression | 565 tests passed, including doc tests; zero failed or ignored. |
+| Rust 1.89.0 Clippy | All targets and the heap example passed with warnings denied. Formatting passed. |
+| Imaging | Abrupt subprocess exits before and after the periodic checkpoint, sparse dirty-tail cleanup, interrupted tail resizing, torn retry replay, source/output replacement or change, map corruption, invalid ranges, v2 compatibility and scattered retry recovery passed. |
+| Unicode | Valid surrogate pairs and malformed escapes, including a real MCP triage request containing an escaped filename, passed. |
+| ext4 | Existing Rust ext4 and journal regressions passed. The previous kernel and public NIST results below describe the qualified main baseline. |
+
+### Data-protection review
+
+The implementation preserves read-only source access and existing source/output
+alias checks. The output is locked before map parsing and content verification.
+Map bounds, span counts, checksum and redo range membership are checked before
+any resume write. A changed source, replaced output, truncated committed
+prefix or changed committed bytes fails closed. The tail reset can itself be
+interrupted: the next resume accepts a shorter file only if the entire
+committed prefix is still present and verified.
+
+Retry map publication precedes in-place writes. The old digest covers every
+byte outside the exact pending ranges; those ranges are known zero-filled
+bad sectors. The final map is published only after the output is synchronized
+and the replayed bytes checked. Failed/silent partial writes retain the redo
+record until a successful replay. Previously committed readable sectors
+are never intentionally rewritten by a retry.
+
+Review found two important constraints: inode reuse requires a birth-time
+identity (otherwise use v2), and hashing a whole committed image each time
+would be prohibitive. The implementation uses bounded redo batches and
+64 MiB digest spans. Maps are still rewritten on each durable checkpoint;
+large-image throughput requires separate measurement. The protection model
+assumes a trusted local map and no non-cooperating concurrent writers.
+
+See the [imaging instructions](README.md#image-a-failing-drive-first-recommended) and the regression tests in
+`src/image/checkpoint.rs`, `src/json.rs` and `tests/mcp_test.rs`.
 
 ## Verification on main
 
@@ -65,7 +122,7 @@ These results record [PR #4](https://github.com/ManethonSega/Unearth/pull/4) on 
 ## Remaining limits
 
 - An ext4 journal name depends on surviving, valid metadata for the file and a reachable directory. Verify exported content against a known original hash or another independent reference when available. An explicit inspection export can contain overwritten bytes.
-- Automatic resume requires an unchanged, identifiable regular-file source and a version 2 checkpoint. Legacy checkpoints and raw-device reads require a fresh run. Raw-device imaging can still record progress.
+- Automatic resume requires an unchanged, identifiable regular-file source and a supported checkpoint. v2 maps retain strict output-stamp validation. Legacy checkpoints and raw-device reads require a fresh run. Raw-device imaging can still record progress.
 - Qualification covered disposable and benchmark images. Physical USB qualification and Xel USB Importer integration remain outside this result.
 
 

@@ -936,9 +936,9 @@ impl Volume {
                 group = new_group;
             }
             let bit = (relative % self.blocks_per_group as u64) as usize;
-            if !bitmap
+            if bitmap
                 .get(bit / 8)
-                .is_some_and(|byte| byte & (1 << (bit % 8)) == 0)
+                .is_none_or(|byte| byte & (1 << (bit % 8)) != 0)
             {
                 return false;
             }

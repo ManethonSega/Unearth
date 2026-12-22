@@ -21,9 +21,12 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 
 use crate::carver::ProgressSink;
+
+mod checkpoint;
 use crate::source::{
     check_distinct_paths, existing_file, file_stamp, reject_alias, replace_checkpoint, Source,
 };
+use checkpoint::{Pending, V3};
 
 /// How much we attempt to read (and write) per iteration.
 const IMAGE_CHUNK: usize = 4 * 1024 * 1024; // 4 MiB
@@ -161,15 +164,6 @@ pub fn image<S: BlockSource>(
         start,
         end,
     };
-    let saved = if opts.resume {
-        let path = checkpoint.map.context("resume requires a map")?;
-        if checkpoint.source_stamp.is_none() {
-            bail!("safe resume requires an identifiable regular-file source");
-        }
-        Some(parse_map(&fs::read_to_string(path)?, start, end)?)
-    } else {
-        None
-    };
     // Validate the actual opened handle before truncating or copying.
     let mut out = OpenOptions::new()
         .read(true)
@@ -191,8 +185,33 @@ pub fn image<S: BlockSource>(
             reject_alias(&out, &sidecar)?;
         }
     }
-    let (resume_from, mut bad) = match saved {
-        Some(saved) => {
+    let mut v3 = None;
+    let mut replayed = 0;
+    let (resume_from, mut bad) = if opts.resume {
+        let path = checkpoint.map.context("resume requires a map")?;
+        if checkpoint.source_stamp.is_none() {
+            bail!("safe resume requires an identifiable regular-file source");
+        }
+        let text = fs::read_to_string(path)?;
+        if text.lines().next() == Some(checkpoint::HEADER) {
+            let mut saved = V3::parse(&text, start, end)?;
+            // Perform every identity/content check before mutating image or map.
+            saved.verify(&checkpoint, &out)?;
+            if saved.pos < end {
+                // Skipped zero runs and unreadable sectors must never retain
+                // stale bytes from beyond the durable high-water mark.
+                out.set_len(saved.pos - start)?;
+                out.set_len(total)?;
+            }
+            if saved.has_pending() {
+                replayed = saved.replay(&checkpoint, &mut out)?;
+            }
+            let result = (saved.pos, saved.bad.clone());
+            v3 = Some(saved);
+            result
+        } else {
+            // Existing v2 maps keep their original strict stamp semantics.
+            let saved = parse_map(&text, start, end)?;
             if Some(saved.source.as_str()) != checkpoint.source_stamp
                 || saved.output != file_stamp(&out)?
                 || out.metadata()?.len() != total
@@ -201,20 +220,36 @@ pub fn image<S: BlockSource>(
             }
             (saved.pos, saved.bad)
         }
-        None => {
-            out.set_len(0)?;
-            (start, Vec::new())
-        }
-    };
-    // Size the file up front so skipped (sparse) and unreadable regions become
-    // real holes that read back as zero.
-    if !opts.resume {
+    } else {
+        out.set_len(0)?;
         out.set_len(total)
             .with_context(|| format!("sizing image {}", opts.output.display()))?;
-    }
+        if checkpoint.map.is_some() && checkpoint.source_stamp.is_some() {
+            if let Ok(mut state) = V3::new(&checkpoint, &out) {
+                // Make the destination directory entry durable too, even if
+                // the map is on a different filesystem.
+                #[cfg(unix)]
+                File::open(
+                    opts.output
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| std::path::Path::new(".")),
+                )?
+                .sync_all()?;
+                state.save_progress(&checkpoint, &out, start, &[])?;
+                v3 = Some(state);
+            }
+        }
+        if v3.is_none() {
+            checkpoint.save(&out, start, &[])?;
+        }
+        (start, Vec::new())
+    };
 
     let mut stats = ImageStats {
         bytes_total: total,
+        bytes_copied: replayed,
+        bytes_recovered_retry: replayed,
         // Account for unreadable bytes carried over from a prior run.
         bytes_zeroed: bad.iter().map(|&(_, len)| len).sum(),
         ..Default::default()
@@ -269,7 +304,7 @@ pub fn image<S: BlockSource>(
 
         // Checkpoint periodically so an abrupt kill loses little progress.
         if checkpoint.map.is_some() && abs - last_flush >= MAP_FLUSH_INTERVAL {
-            checkpoint.save(&out, abs, &merge_regions(&bad))?;
+            save_progress(&checkpoint, &mut v3, &out, abs, &merge_regions(&bad))?;
             last_flush = abs;
         }
     }
@@ -277,17 +312,34 @@ pub fn image<S: BlockSource>(
     // Retry passes: re-read the regions that failed, in case the drive returns
     // data on a later attempt. Skipped if the main copy was cancelled.
     if !stats.cancelled && opts.retries > 0 && !bad.is_empty() {
-        retry_bad_regions(
-            src,
-            opts,
-            &mut out,
-            sector,
-            start,
-            &mut bad,
-            &mut stats,
-            progress,
-            &checkpoint,
-        )?;
+        if let Some(state) = v3.as_mut() {
+            // The complete first pass must be durable before any in-place
+            // retry. Each retry transaction durably records its redo bytes.
+            state.save_progress(&checkpoint, &out, abs, &merge_regions(&bad))?;
+            retry_v3(
+                src,
+                opts,
+                &mut out,
+                sector,
+                state,
+                &mut stats,
+                progress,
+                &checkpoint,
+            )?;
+            bad = state.bad.clone();
+        } else {
+            retry_bad_regions(
+                src,
+                opts,
+                &mut out,
+                sector,
+                start,
+                &mut bad,
+                &mut stats,
+                progress,
+                &checkpoint,
+            )?;
+        }
     }
 
     out.flush().context("flushing image")?;
@@ -295,8 +347,95 @@ pub fn image<S: BlockSource>(
 
     stats.bad_regions = merge_regions(&bad);
     // Always leave an up-to-date map (covers completion and cancellation).
-    checkpoint.save(&out, abs, &stats.bad_regions)?;
+    save_progress(&checkpoint, &mut v3, &out, abs, &stats.bad_regions)?;
     Ok(stats)
+}
+
+fn save_progress(
+    cp: &Checkpoint<'_>,
+    v3: &mut Option<V3>,
+    out: &File,
+    pos: u64,
+    bad: &[BadRegion],
+) -> Result<()> {
+    match v3 {
+        Some(state) => state.save_progress(cp, out, pos, bad),
+        None => cp.save(out, pos, bad),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retry_v3<S: BlockSource>(
+    src: &S,
+    opts: &ImageOptions,
+    out: &mut File,
+    sector: u64,
+    state: &mut V3,
+    stats: &mut ImageStats,
+    progress: &dyn ProgressSink,
+    cp: &Checkpoint<'_>,
+) -> Result<()> {
+    let mut buf = vec![0; IMAGE_CHUNK];
+    for _ in 0..opts.retries {
+        if state.bad.is_empty() {
+            break;
+        }
+        let mut recovered = 0;
+        let mut pending: Vec<Pending> = Vec::new();
+        let mut pending_len = 0usize;
+        let mut chunk_end = 0;
+        'regions: for (off, len) in state.bad.clone() {
+            let end = off + len;
+            let mut pos = off;
+            while pos < end {
+                if progress.cancelled() {
+                    stats.cancelled = true;
+                    break 'regions;
+                }
+                // Coalesce scattered successful sectors within the same hash
+                // span. Limit the redo payload to IMAGE_CHUNK bytes.
+                if pos >= chunk_end || pending_len == IMAGE_CHUNK {
+                    recovered += state.commit_retry(cp, out, std::mem::take(&mut pending))?;
+                    pending_len = 0;
+                    chunk_end = state.retry_span_end(pos);
+                }
+                let want = sector
+                    .min(end - pos)
+                    .min(chunk_end - pos)
+                    .min((IMAGE_CHUNK - pending_len) as u64) as usize;
+                match src.read_at(pos, &mut buf[..want]) {
+                    Ok(n) if n > 0 && n <= want => {
+                        if let Some(last) = pending
+                            .last_mut()
+                            .filter(|p| p.offset + p.bytes.len() as u64 == pos)
+                        {
+                            last.bytes.extend_from_slice(&buf[..n]);
+                        } else {
+                            pending.push(Pending {
+                                offset: pos,
+                                bytes: buf[..n].to_vec(),
+                            });
+                        }
+                        pending_len += n;
+                        pos += n as u64;
+                    }
+                    _ => pos += want as u64,
+                }
+            }
+        }
+        recovered += state.commit_retry(cp, out, pending)?;
+        stats.bytes_copied += recovered;
+        stats.bytes_recovered_retry += recovered;
+        stats.bytes_zeroed = stats.bytes_zeroed.saturating_sub(recovered);
+        if stats.cancelled {
+            break;
+        }
+        stats.retry_passes += 1;
+        if recovered == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Re-read the currently-bad regions up to `opts.retries` times. Sectors that
@@ -375,7 +514,7 @@ struct Checkpoint<'a> {
 }
 
 impl Checkpoint<'_> {
-    fn save(&self, out: &File, pos: u64, bad: &[BadRegion]) -> Result<()> {
+    fn check(&self, out: &File) -> Result<()> {
         let Some(path) = self.map else { return Ok(()) };
         if let (Some(source), Some(stamp)) = (self.source, self.source_stamp) {
             if file_stamp(source)? != stamp {
@@ -388,6 +527,12 @@ impl Checkpoint<'_> {
             }
             reject_alias(out, &sidecar)?;
         }
+        Ok(())
+    }
+
+    fn save(&self, out: &File, pos: u64, bad: &[BadRegion]) -> Result<()> {
+        let Some(path) = self.map else { return Ok(()) };
+        self.check(out)?;
         out.sync_all()
             .context("persisting image before checkpoint")?;
         let mut text = format!(
@@ -760,13 +905,13 @@ mod tests {
             first.bytes_copied < data.len() as u64,
             "first run should not finish"
         );
-        let saved = parse_map(
-            &std::fs::read_to_string(&map).unwrap(),
-            0,
-            data.len() as u64,
-        )
-        .unwrap();
-        assert!(saved.pos > 0 && saved.pos < data.len() as u64);
+        let text = std::fs::read_to_string(&map).unwrap();
+        let pos = if text.lines().next() == Some(checkpoint::HEADER) {
+            V3::parse(&text, 0, data.len() as u64).unwrap().pos
+        } else {
+            parse_map(&text, 0, data.len() as u64).unwrap().pos
+        };
+        assert!(pos > 0 && pos < data.len() as u64);
 
         // Resume: only the remainder is copied, and the image ends up complete.
         let resume_opts = ImageOptions {
