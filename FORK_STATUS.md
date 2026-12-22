@@ -2,9 +2,10 @@
 
 Updated 22 December 2026.
 
-[PR #8](https://github.com/ManethonSega/Unearth/pull/8) is merged.
-See [verification on main](#verification-on-main) for the qualified baseline
-and [imaging changes](#imaging-changes-after-pr-8) for subsequent testing.
+[PR #9](https://github.com/ManethonSega/Unearth/pull/9) and
+[PR #10](https://github.com/ManethonSega/Unearth/pull/10) are merged into
+`main`. See [verification on main](#verification-on-main) for the latest
+results and [imaging changes](#imaging-changes-after-pr-8) for the design.
 
 The fork's `main` includes the standalone repairs developed from Unearth 0.4.1
 and the later upstream updates that were already on `main`. The installer builds
@@ -13,7 +14,8 @@ reference. The fork has no published GitHub release. This work remains isolated
 from Xel USB Importer.
 
 - [Upstream 0.4.1 baseline](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686)
-- [Latest qualified main code `a8e0858`](https://github.com/ManethonSega/Unearth/commit/a8e08581c069f35e4e2e3456d4f5be590b5c37df)
+- [Verified code on main `e096877`](https://github.com/ManethonSega/Unearth/commit/e096877504672f54e729a24ac603e22ebfc6c653)
+- [PR #9 merge `d95c8b5`](https://github.com/ManethonSega/Unearth/commit/d95c8b579df2993c6d9866f358914743f12b29b1)
 - [Metadata-only overwrite handling](#metadata-only-overwrite-handling)
 - [Reference-backed recovery milestone `83e7da2`](https://github.com/ManethonSega/Unearth/commit/83e7da2e6c08fdacb3819e3114554a2dfed47b57)
 - [Original repair qualification commit `3d231b3`](https://github.com/ManethonSega/Unearth/commit/3d231b3055cf9c1966da67339dbf91ff9aac27e8)
@@ -25,7 +27,7 @@ from Xel USB Importer.
 | Finding | Repair in the fork |
 | --- | --- |
 | An imaging output or sidecar could alias the source. | Imaging rejects source aliases before writing and locks the output while active. |
-| Imaging and carving could resume against stale state or a different input. | Version 2 checkpoints bind the operation to the source and its configuration. Imaging binds the destination and byte range, synchronizes written data, then atomically publishes the checkpoint. Carving also checks its options and the saved outputs. |
+| Imaging and carving could resume against stale state or a different input. | V3 imaging binds the source, output and range, verifies committed spans and protects in-progress retries. V2 maps keep their strict stamp checks. Carving verifies its source, options and saved outputs. |
 | ext4 could export overwritten free blocks using a deleted file’s old map. | Unearth reports these metadata candidates without exporting their bytes by default. Explicit inspection exports remain `unverified` with `recovered: false`. Currently allocated extents are skipped, and fully unwritten extents still export logical zeros. |
 | A deleted ext4 filename could disappear from the live directory or conflict with stale directory bytes. | Unearth checks committed, checksummed JBD2 v3 directory and inode evidence. It prefers the journal name over stale directory bytes and suppresses ambiguous paths. |
 | Repeated filename mentions could match unrelated text, and inferred lengths could include stale bytes or drop original trailing zero bytes. | Reference-backed ext4 recovery matches the original path, byte length, and SHA-256 against a unique free block. It skips uninitialized block groups and reuses a scan buffer. |
@@ -122,6 +124,28 @@ See the [imaging instructions](README.md#image-a-failing-drive-first-recommended
 
 ## Verification on main
 
+### PR #9 and PR #10
+
+On 22 December 2026 the fork merged [incremental checkpoints and guarded
+Linux resume](https://github.com/ManethonSega/Unearth/pull/9) first, then
+[Windows v3 and native CI](https://github.com/ManethonSega/Unearth/pull/10).
+Each merge retained all commits and matched the tested branch tree.
+These results cover the combined code at [`e096877`](https://github.com/ManethonSega/Unearth/commit/e096877504672f54e729a24ac603e22ebfc6c653).
+
+| Check on the combined code | Observed result |
+| --- | --- |
+| [Linux](https://github.com/ManethonSega/Unearth/actions/runs/51020572528) | 572 instrumented tests passed, zero failed or ignored. Formatting, Clippy and the heap example passed. |
+| [Windows](https://github.com/ManethonSega/Unearth/actions/runs/51020572893) | Windows Server 2022 x64 MSVC on a fixed NTFS volume passed 572 stable tests and Clippy. Rust 1.89 separately passed all 25 imaging tests. Both suites include the abrupt-exit test before and after a periodic checkpoint. |
+| [Kernel ext4](https://github.com/ManethonSega/Unearth/actions/runs/51020572900) | All 11 cases passed. Explicit inspection recovered the original name and 8,192 bytes of `journal.txt` from the unmodified fixture. Intact and overwritten free-block candidates stayed report-only by default. |
+| [Reference-backed ext4](https://github.com/ManethonSega/Unearth/actions/runs/51020572900) | Ten independent correlation cases passed. The NIST `Botein.txt` candidate matched the original 712 bytes and SHA-256. Duplicate, allocated and erased controls produced no export. Source hashes stayed unchanged. |
+| [Original metadata-only benchmark](#metadata-only-overwrite-handling) | The overwrite protection gate passed. The positive recovery gate remains unmet and the original score exits 2. A reference-backed match stays unverified. |
+
+The [scale and VM results](tests/imaging/README.md) cover a full 1 GB file,
+high offsets in sparse images, synthetic span digests and an abrupt guest
+shutdown. They do not measure full-drive throughput or physical power loss.
+
+### PR #8 verification
+
 [PR #8 qualification](https://github.com/ManethonSega/Unearth/actions/runs/51012745697)
 passed on `6b3f60a`. Its merge [`f20493f`](https://github.com/ManethonSega/Unearth/commit/f20493f23e77daf66f0024bb209b261259828d0c)
 had the same tree. [Hosted CI](https://github.com/ManethonSega/Unearth/actions/runs/51013081520)
@@ -172,12 +196,12 @@ These results record [PR #4](https://github.com/ManethonSega/Unearth/pull/4) on 
 
 - An ext4 journal name depends on surviving, valid metadata for the file and a reachable directory. Verify exported content against a known original hash or another independent reference when available. An explicit inspection export can contain overwritten bytes.
 - Automatic resume requires an unchanged, identifiable regular-file source and a supported checkpoint. v2 maps retain strict output-stamp validation. Legacy checkpoints and ordinary raw-device reads require a fresh run. Only guarded Linux imaging started with an explicit map supports device resume.
-- Qualification covered disposable and benchmark images. Physical USB qualification and Xel USB Importer integration remain outside this result.
+- Qualification covered generated images, public benchmarks and virtual disks. Hardware testing is still needed for physical USB adapters, actual power loss and full multi-terabyte copying. Guarded Linux device resume requires simple separate local storage. RAID and ZFS destinations remain unqualified. Windows physical drive resume remains unsupported.
 
 
 ## Metadata-only overwrite handling
 
-The [PR #6 verification](#verification-on-main) used the original benchmark
+The [PR #6 verification](#pr-6-verification) used the original benchmark
 inputs. In the NIST DFR-01 image, directory slack names `Botein.txt` at inode 13. The live inode and its sole descriptor-referenced journal copy have the
 same generation (`406633874`), zero size, and zero extent entries. The old
 journal descriptor names inode-table block 293 and its payload at journal

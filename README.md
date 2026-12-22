@@ -1,39 +1,54 @@
-# unearth
+# Unearth
 
-[![codecov](https://codecov.io/gh/MarcelRoozekrans/Unearth/graph/badge.svg)](https://codecov.io/gh/MarcelRoozekrans/Unearth)
+[![Linux CI](https://github.com/ManethonSega/Unearth/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ManethonSega/Unearth/actions/workflows/ci.yml)
+[![Windows imaging](https://github.com/ManethonSega/Unearth/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/ManethonSega/Unearth/actions/workflows/windows.yml)
+[![ext4 qualification](https://github.com/ManethonSega/Unearth/actions/workflows/xel-ext4.yml/badge.svg?branch=main)](https://github.com/ManethonSega/Unearth/actions/workflows/xel-ext4.yml)
 
-## Xel fork status
+Unearth is a read-only Rust toolkit for imaging damaged media, recovering deleted files and finding lost partitions. This fork builds on Unearth 0.4.1. **Write images, maps and recovered files to a separate disk.**
 
-The fork includes the Unearth 0.4.1 repairs, journal-based ext4 filename
-recovery, and [reference-backed ext4 text recovery](#reference-backed-ext4-recovery).
-[PR #6](https://github.com/ManethonSega/Unearth/pull/6) makes ext4 metadata
-candidates that depend on free data blocks [report-only by default](#review-unverified-ext4-metadata-candidates).
-See the [verified test results](FORK_STATUS.md#verification-on-main) and the
-[fork install guide](#install-the-unearth-fork).
+[Install this fork](#install-the-unearth-fork) · [Create or resume an image](#image-a-failing-drive-first-recommended) · [Recover ext4 files](#review-unverified-ext4-metadata-candidates) · [Verification history](FORK_STATUS.md#verification-on-main)
 
-`unearth` is a dependency-light, **read-only** data-recovery and disk-forensics
-toolkit in pure Rust. It brings back deleted and lost files — by
-**filesystem-aware undelete** and by **signature carving** of 150+ formats — and
-goes further: whole-filesystem and **lost-partition** recovery, bad-sector-tolerant
-**imaging**, volume triage across ~28 filesystems, and runtime-extensible custom
-carvers. Drive it from the shell or from an **AI agent over MCP**.
+## What's new on main
 
-At its core are two complementary recovery strategies:
+**22 December 2026** · [PR #9](https://github.com/ManethonSega/Unearth/pull/9) and [PR #10](https://github.com/ManethonSega/Unearth/pull/10) bring incremental checkpoints, guarded Linux device resume and native Windows NTFS support to `main`.
 
-| Command    | Strategy                               | Restores names? | Works after format? |
-|------------|----------------------------------------|-----------------|---------------------|
-| `undelete` | Filesystem-aware (FAT/exFAT/NTFS/ext/HFS+) | **Yes**     | No (needs metadata) |
-| `scan`     | Signature carving                      | No              | **Yes**             |
+| Area | What changed and when it matters |
+| --- | --- |
+| Crash recovery | [V3 imaging](#image-a-failing-drive-first-recommended) saves an initial checkpoint before copying. After an interruption, `--resume` checks the source, destination, range and SHA-256 hashes of committed 64 MiB spans. It clears and recopies only the uncommitted tail. A retry log protects partially written repairs to bad sectors. |
+| Checkpoint performance | Sequential copies append digest records, alternate between two checksummed headers and periodically compact the map. A torn header can fall back to the previous valid commit. Corrupt committed records stop resume. Older v3 snapshots remain readable. V2 maps retain their original stamp checks. |
+| Linux whole disks | Add `--guarded-device --map FILE` from the first run for an eligible unmounted, kernel read-only SCSI disk. Unearth checks exclusive access, hardware identity, geometry, nine content samples and separate destination storage. A matching disk can resume after its device name changes. Missing, duplicate or conflicting evidence stops the operation. |
+| Windows files | Local fixed NTFS volumes support v3. Unearth checks volume and file IDs, creation times, committed source bytes and pending retry data. It blocks conflicting writers, reserves the map and uses write-through replacement. Use a new map for a fresh job. Windows device resume remains unsupported. |
+| Windows scan compatibility | Scan checkpoints now distinguish files with identical sizes and timestamps using path, volume and file ID. **Start a fresh carving scan** for older Windows scan checkpoints. Existing v2 imaging maps remain usable under their original checks. |
+| Source and export protection | Imaging checks output and sidecar aliases and locks the image. New Unix images are private. Guarded Linux jobs protect the map and refuse to replace a summary. FAT, exFAT and NTFS discard incomplete exports after a short read. |
+| Deleted ext4 names | A valid, committed journal transaction can restore a wiped filename when the directory and inode evidence agree. Ambiguous names and currently allocated data extents are skipped. |
+| Overwritten ext4 data | [Free-block candidates](#review-unverified-ext4-metadata-candidates) are report-only by default. `--export-unverified-ext4` saves their current bytes for inspection. They remain `unverified` with `recovered: false`. Fully unwritten extents can still export as logical zeros. |
+| Missing ext4 block maps | [Reference-backed recovery](#reference-backed-ext4-recovery) requires a trusted relative path, exact size and SHA-256. It rejects duplicate, allocated and mismatched candidates. The search covers eligible single-block text files on clean ext4 volumes up to 512 MiB. |
+| Scan efficiency | The [supervised Linux reader](FORK_STATUS.md#earlier-correlation-and-byte-broker-qualification) caches a 64 KiB page. The ext4 search skips uninitialized block groups and reuses its buffer. One 192 MiB sparse fixture required 84% fewer transferred bytes. |
+| MCP and installation | Escaped Unicode pairs, including emoji, now decode correctly. Invalid pairs are rejected. MCP tests encode Windows paths correctly. The installer builds this fork's `main` by default. BeFS and ext4 lint repairs preserve Rust 1.89 support. |
 
-**Use `undelete` first** if the filesystem is still intact (e.g. you just
-deleted a file): it reads the directory entries that survive deletion and
-restores files with their **original names, folder paths, sizes, and
-timestamps**. Fall
-back to `scan` (carving) when the filesystem itself is damaged, formatted, or
-its partition table is gone.
+### Verified results and limits
 
-> These are the same general techniques used by tools like *PhotoRec*,
-> *foremost*, *scalpel*, and *testdisk*.
+The merged code is [`e096877`](https://github.com/ManethonSega/Unearth/commit/e096877504672f54e729a24ac603e22ebfc6c653). Counts below are per suite. The suites overlap.
+
+| Check | Result |
+| --- | --- |
+| [Linux CI](https://github.com/ManethonSega/Unearth/actions/runs/51020572528) | 572 instrumented tests passed. Formatting, Clippy and the heap example passed. |
+| [Native Windows CI](https://github.com/ManethonSega/Unearth/actions/runs/51020572893) | Windows Server 2022 x64 MSVC on NTFS passed 572 stable tests and Clippy. All 25 imaging tests also passed on Rust 1.89. |
+| [ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/51020572900) | 11 kernel journal cases and 10 independent correlation cases passed. Explicit inspection recovered the wiped name `journal.txt` and all 8,192 bytes. Reference-backed `Botein.txt` matched all 712 bytes. Duplicate, allocated and erased controls produced no export. |
+| [Scale and interruption tests](tests/imaging/README.md) | A full 1 GB file, sparse end ranges through 8 TB, 119,209 simulated journal records and six QEMU checks passed. Near 4 TB, journal writes totaled 519 MB versus about 124 GB calculated for the old digest lines. This measures checkpoint traffic only. |
+
+**Metadata-only limitation.** The original metadata-only benchmark still cannot recover `Botein.txt` because both the file size and block map were erased. Its reference-backed match remains an unverified candidate. The overwrite protection check passes.
+
+**Hardware limits.** The interruption tests used virtual disks. Full multi-terabyte copying, physical USB adapters, actual power loss and guarded imaging to RAID or ZFS still need hardware qualification. [See the test methods and scope](tests/imaging/README.md).
+
+## Choosing a recovery method
+
+Unearth supports filesystem-aware undelete, signature carving for 150+ formats, lost-partition discovery, volume triage and custom carvers. Run it from the shell or through the [MCP server](#use-from-an-ai-agent-mcp-server).
+
+| Command | Best use | What survives |
+| --- | --- | --- |
+| `undelete` | Start here if the filesystem is still intact. | Names, folder paths, sizes and timestamps can survive when metadata is available. |
+| `scan` | Search for recognizable content after formatting, partition loss or metadata damage. | Files are named by type and offset. Original names and folders are unavailable. |
 
 ## How each strategy works
 
@@ -164,11 +179,9 @@ sole journal copy have zero length and no extent map, so metadata alone
 still cannot recover it. The example uses an independent reference and
 returned the exact 712 bytes without modifying the image.
 
-On [`a8e0858`](https://github.com/ManethonSega/Unearth/commit/a8e08581c069f35e4e2e3456d4f5be590b5c37df), [full CI](https://github.com/ManethonSega/Unearth/actions/runs/50896526778)
-passed 555 tests. The [ext4 suite](https://github.com/ManethonSega/Unearth/actions/runs/50896526773)
-passed 11 journal cases, 10 generated-image cases, and three NIST negative
-controls. The original benchmark’s overwrite gate passed. Its metadata-only
-positive gate remains unmet.
+See [verified results and limits](#verified-results-and-limits) for the merged code.
+The [original metadata-only benchmark](FORK_STATUS.md#metadata-only-overwrite-handling)
+still fails its positive recovery check. Its overwrite protection check passes.
 
 [Detailed results](FORK_STATUS.md#verification-on-main) · [Fixture instructions](tests/xel/README.md#independent-content-correlation-benchmark)
 
@@ -338,10 +351,9 @@ emit a wrong length.
 
 This repo doubles as a [Claude Code](https://code.claude.com) **plugin
 marketplace**, so you can wire up the MCP server and the custom-carver skill in
-two commands instead of editing config by hand. First make sure the
-`unearth` binary is on your `PATH` (`cargo install unearth`, or drop a
-release binary somewhere on `PATH`) — the plugin launches it, it doesn't bundle
-it. Then, in Claude Code:
+two commands. [Build this fork](#install-the-unearth-fork) and put the resulting
+`unearth` binary on your `PATH`. The plugin launches that binary. In Claude Code,
+run the following commands from this checkout.
 
 ```
 /plugin marketplace add ./
