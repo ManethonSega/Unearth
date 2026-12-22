@@ -381,7 +381,7 @@ mostly-empty drive stays small on a filesystem that supports sparse files.
 
 Use `--map` to record durable progress and unreadable regions. New imaging
 maps use v3 on Unix filesystems that provide a stable file identity including
-creation time. Resume requires the original, unchanged regular-file source,
+creation time. File resume requires the original, unchanged regular-file source,
 the same output file and the same byte range. The initial checkpoint is saved
 before copying, followed by checkpoints every 64 MiB and on cancellation or
 completion. SHA-256 hashes of committed spans are checked on resume. A dirty
@@ -393,13 +393,16 @@ Keep the map together with the image and protect it from modification or
 disclosure. It contains hashes and may temporarily contain recovered sector
 bytes. Its checksum detects accidental corruption but is not authentication.
 Resume verifies the complete committed prefix once. New checkpoints hash only
-new or affected spans; the map itself is atomically rewritten. The source and
-output must not be modified by other software during imaging.
+new or affected spans. During sequential copying Unearth appends each complete
+64 MiB span digest, syncs it, then updates one of two checksummed headers.
+It periodically replaces the journal with a compact snapshot. Keep using this
+version or newer to resume in-progress journals. Earlier v3 snapshots are
+still accepted. Other programs must leave the source, image and map alone.
 
 Existing v2 maps, and new maps on platforms/filesystems without the required
 identity, retain the strict timestamp-based resume checks. A changed output
-with a v2 map or an unsupported legacy map requires a fresh copy. Raw devices
-can record progress but cannot automatically resume. Validation failures
+with a v2 map or an unsupported legacy map requires a fresh copy. By default
+raw devices can record progress but cannot resume. Validation failures
 preserve the existing image and map. The crash-recovery guarantee begins after
 the initial checkpoint is durable and depends on filesystem sync semantics.
 
@@ -407,6 +410,32 @@ the initial checkpoint is durable and depends on filesystem sync semantics.
 unearth image card.img copy.img --map copy.map
 unearth image card.img copy.img --map copy.map --resume
 ```
+
+**Experimental Linux device resume** requires an explicit choice on both
+runs. Use only a verified, unmounted, kernel read-only whole SCSI disk and
+a separate, simple, local destination with stable file birth times. The
+destination directory must already exist. Start with new image and map names.
+The variables below stand for a verified source device and destination directory.
+
+```sh
+unearth image "$SOURCE" "$DEST/disk.img" --map "$DEST/disk.map" --guarded-device
+# After interruption, verify the disk again and keep the original range.
+unearth image "$SOURCE" "$DEST/disk.img" --map "$DEST/disk.map" --guarded-device --resume
+```
+
+Unearth requests exclusive read-only access. It checks the disk identifier
+(NAA WWID), serial page, vendor, model, geometry and nine 64 KiB samples.
+The device path may change. Missing or duplicate identity, unreadable or
+insufficiently distinct samples and changed fingerprints stop the operation.
+There is no automatic fallback. Protect the source against writes independently.
+Samples cannot detect every change. Repeated sampling adds seeks, which can
+stress failing media. Use a fresh acquisition if identity is uncertain.
+
+Use trusted directories and keep image, map and any new summary on independent
+storage away from the source. The check covers the primary backing disk.
+Do not use external filesystem journals, pooled or layered storage here.
+Physical adapters, RAID/ZFS and real power cuts are unqualified. The flag is
+CLI-only. See [test methods and limits](tests/imaging/README.md).
 
 A failing drive often returns data on a later attempt. `--retry-bad <N>` makes
 up to `N` extra passes over just the unreadable regions after the main copy,
@@ -426,6 +455,7 @@ sudo unearth image /dev/sdb card.img --map card.map --retry-bad 3
     --sector-size <BYTES> Bad-sector retry granularity (default: 512)
     --map <FILE>          Checkpoint progress here for --resume
     --resume              Resume a prior run from its map file
+    --guarded-device      Opt in to Linux whole-disk resume (requires --map)
     --retry-bad <PASSES>  Re-read unreadable regions this many extra times
     --hash                SHA-256 the written image (chain of custody)
     --summary <FILE>      Write a run summary (.json => JSON, else text)

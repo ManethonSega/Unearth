@@ -2,8 +2,9 @@
 
 Updated 22 December 2026.
 
-The crash-resume, Unicode and Rust 1.89 maintenance candidate extends the
-qualified main baseline described below. See [candidate review](#crash-resume-and-unicode-candidate).
+[PR #8](https://github.com/ManethonSega/Unearth/pull/8) is merged.
+See [verification on main](#verification-on-main) for the qualified baseline
+and [imaging changes](#imaging-changes-after-pr-8) for subsequent testing.
 
 The fork's `main` includes the standalone repairs developed from Unearth 0.4.1
 and the later upstream updates that were already on `main`. The installer builds
@@ -31,7 +32,27 @@ from Xel USB Importer.
 | FAT, NTFS and exFAT could publish incomplete files. | A short read discards the staged file and records a skipped export. |
 | The installer could select upstream instead of the repaired fork. | The fork installer defaults to building `main` and accepts `UNEARTH_REF` to pin the qualified commit. |
 
-## Crash-resume and Unicode candidate
+## Imaging changes after PR #8
+
+- Sequential v3 imaging now appends chained digest records under alternating
+  checksummed headers. Torn header recovery, rejection of corrupt committed
+  records, periodic compaction and older v3 snapshot loading are covered.
+- Linux CLI users can explicitly opt in to guarded whole-disk resume on
+  qualifying, independently write-protected SCSI media. See the
+  [requirements and commands](README.md#image-a-failing-drive-first-recommended).
+  Windows retains strict v2 behavior.
+- The independent data-protection review led to private new Unix images,
+  exclusive guarded map ownership across replacements, no-clobber summary
+  creation and fingerprint checks before checkpoint publication.
+- Local Rust 1.89 testing passed 573 tests including the doc test, zero failures
+  or ignored tests. Both 1.89 and stable passed all-target Clippy and formatting.
+  The 1.89 heap example passed Clippy.
+- [Qualification methods and measurements](tests/imaging/README.md) include
+  a full 1 GB file, sparse offsets through 8 TB, 119,209 synthetic digest
+  records and six QEMU checks. Full multi-terabyte copying, physical power
+  loss and USB hardware remain unqualified.
+
+## PR #8 crash resume and Unicode
 
 - Imaging v3 uses an initial durable map, 64 MiB SHA-256 span hashes, source
   stamps and stable Unix destination identities. Resume verifies committed
@@ -48,7 +69,7 @@ from Xel USB Importer.
   concurrent writers or authenticated maps, physical power-cut behavior,
   Windows v3 support and multi-TiB qualification remain outside this result.
 
-### Local candidate verification (22 December 2026)
+### Local PR #8 verification (22 December 2026)
 
 | Check | Result |
 | --- | --- |
@@ -56,7 +77,7 @@ from Xel USB Importer.
 | Rust 1.89.0 Clippy | All targets and the heap example passed with warnings denied. Formatting passed. Stable 1.100.1 all-target Clippy and formatting passed after two additional syntax-only lint fixes. |
 | Imaging | Abrupt subprocess exits before and after the periodic checkpoint, sparse dirty-tail cleanup, interrupted tail resizing, torn retry replay, source/output replacement or change, map corruption, invalid ranges, v2 compatibility and scattered retry recovery passed. |
 | Unicode | Valid surrogate pairs and malformed escapes, including a real MCP triage request containing an escaped filename, passed. |
-| ext4 | Existing Rust ext4 and journal regressions passed. Ten independent generated correlation cases (five exact exports, five refusals) and the original NIST reference-backed 712-byte file plus duplicate, allocated and erased controls passed with source hashes unchanged. The kernel-created journal and original metadata-only workflow results below describe the prior qualified main baseline. |
+| ext4 | Existing Rust ext4 and journal regressions passed. Ten independent generated correlation cases (five exact exports, five refusals) and the original NIST reference-backed 712-byte file plus duplicate, allocated and erased controls passed with source hashes unchanged. The subsequent kernel and metadata-only checks are recorded below. |
 
 ### Data-protection review
 
@@ -78,14 +99,28 @@ are never intentionally rewritten by a retry.
 Review found two important constraints: inode reuse requires a birth-time
 identity (otherwise use v2), and hashing a whole committed image each time
 would be prohibitive. The implementation uses bounded redo batches and
-64 MiB digest spans. Maps are still rewritten on each durable checkpoint;
-large-image throughput requires separate measurement. The protection model
+64 MiB digest spans. PR #8 rewrote maps on each checkpoint. The later
+incremental journal reduces this cost for sequential imaging. The protection model
 assumes a trusted local map and no non-cooperating concurrent writers.
 
 See the [imaging instructions](README.md#image-a-failing-drive-first-recommended) and the regression tests in
 `src/image/checkpoint.rs`, `src/json.rs` and `tests/mcp_test.rs`.
 
 ## Verification on main
+
+[PR #8 qualification](https://github.com/ManethonSega/Unearth/actions/runs/51012745697)
+passed on `6b3f60a`. Its merge [`f20493f`](https://github.com/ManethonSega/Unearth/commit/f20493f23e77daf66f0024bb209b261259828d0c)
+had the same tree. [Hosted CI](https://github.com/ManethonSega/Unearth/actions/runs/51013081520)
+passed 564 instrumented tests with zero failures or ignored tests.
+[Post-merge ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/51013081608)
+passed 11 kernel cases and ten independent correlation cases. Explicit export
+recovered the wiped name `journal.txt` and all 8,192 bytes. Reference-backed
+NIST recovery matched all 712 bytes of `Botein.txt` as an unverified candidate.
+Duplicate, allocated and erased controls refused export. Input hashes stayed
+unchanged. The overwrite gate passed. The original metadata-only positive
+gate still fails because the file lacks a usable historical map.
+
+### PR #6 verification
 
 Verified after merging [PR #6](https://github.com/ManethonSega/Unearth/pull/6) at [`a8e0858`](https://github.com/ManethonSega/Unearth/commit/a8e08581c069f35e4e2e3456d4f5be590b5c37df).
 
@@ -122,7 +157,7 @@ These results record [PR #4](https://github.com/ManethonSega/Unearth/pull/4) on 
 ## Remaining limits
 
 - An ext4 journal name depends on surviving, valid metadata for the file and a reachable directory. Verify exported content against a known original hash or another independent reference when available. An explicit inspection export can contain overwritten bytes.
-- Automatic resume requires an unchanged, identifiable regular-file source and a supported checkpoint. v2 maps retain strict output-stamp validation. Legacy checkpoints and raw-device reads require a fresh run. Raw-device imaging can still record progress.
+- Automatic resume requires an unchanged, identifiable regular-file source and a supported checkpoint. v2 maps retain strict output-stamp validation. Legacy checkpoints and ordinary raw-device reads require a fresh run. Only guarded Linux imaging started with an explicit map supports device resume.
 - Qualification covered disposable and benchmark images. Physical USB qualification and Xel USB Importer integration remain outside this result.
 
 

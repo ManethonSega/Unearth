@@ -103,3 +103,9 @@ is wired into `recover::Volume` and `recover::try_parse_volume`. Recovered files
 are written through `hash::HashingWriter` so the manifest gets a SHA-256. Build
 fixtures by hand in `tests/common/` (no `mkfs` needed) and assert byte-for-byte
 recovery.
+
+### Imaging checks
+
+Run `cargo test --locked --lib image::` for focused checkpoint and device checks.
+The [imaging qualification guide](tests/imaging/README.md) covers the optional
+scale and QEMU exercises. Use generated test data and disposable VM disks only.
