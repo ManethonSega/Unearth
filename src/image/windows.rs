@@ -17,6 +17,9 @@ pub(super) fn protect_output(open: &mut OpenOptions) {
 }
 
 pub(crate) fn ordinary_path(path: &Path) -> Result<()> {
+    if device_path(path) {
+        bail!("Windows device paths require guarded whole-disk input");
+    }
     for part in path.components() {
         if let Component::Normal(name) = part {
             let name = name.to_str().context("non-Unicode imaging path")?;
@@ -160,16 +163,58 @@ pub(super) fn map_identity(path: &Path) -> Result<Option<String>> {
         .transpose()
 }
 
+// Read under the job claim. Deny writes and replacement while binding v3
+// to this exact map. Only a v2 header can select the legacy stamp checks.
+pub(super) struct SavedMap {
+    pub bytes: Vec<u8>,
+    pub id: Option<String>,
+}
+
+pub(super) fn load_map(path: &Path) -> Result<SavedMap> {
+    use std::io::Read;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ)
+        .open(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let id = if bytes.starts_with(MAP_HEADER.as_bytes()) {
+        None
+    } else {
+        Some(identity_at(&file, Some(path))?)
+    };
+    Ok(SavedMap { bytes, id })
+}
+
 // A failed identity or sharing check must never silently select v2.
 pub(super) fn protect_source<S: BlockSource>(
     src: &S,
     opts: &ImageOptions,
     out: &File,
     guarded: bool,
+    legacy: bool,
 ) -> Result<Option<File>> {
     let (Some(file), Some(map)) = (src.backing_file(), opts.map.as_deref()) else {
         return Ok(None);
     };
+    if legacy {
+        if guarded {
+            bail!("guarded device resume requires a verified v3 map");
+        }
+        let path = src.backing_path().context("missing Windows image path")?;
+        ordinary_path(path)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .open(path)?;
+        if same_file::Handle::from_file(lock.try_clone()?)?
+            != same_file::Handle::from_file(file.try_clone()?)?
+            || information(out)?.number_of_links() != 1
+        {
+            bail!("changed Windows source or linked output");
+        }
+        return Ok(Some(lock));
+    }
     let parent = map
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

@@ -211,7 +211,7 @@ fn scan_until(
 
     let mut abs = scan_start;
     let mut last_checkpoint = abs;
-    progress.begin(stop - base_start);
+    progress.begin(scan_end - base_start);
     progress.update(abs - base_start);
 
     while abs < stop {
@@ -319,7 +319,9 @@ fn scan_until(
         }
     }
 
-    progress.finish(stats.bytes_scanned);
+    if replay_stop.is_none() {
+        progress.finish(stats.bytes_scanned);
+    }
     // Persist a final checkpoint (covers completion and cancellation). On a
     // completed scan `pos == scan_end`, so a later resume is a no-op.
     if let Some(checkpoint) = &checkpoint {
@@ -582,6 +584,11 @@ fn intern_ext(s: &str) -> Option<&'static str> {
     crate::signatures::SIGNATURES
         .iter()
         .map(|sig| sig.ext)
+        // ZIP and OLE classification can produce more specific extensions.
+        .chain([
+            "epub", "odt", "ods", "odp", "apk", "docx", "xlsx", "pptx", "jar", "msi", "msg", "ppt",
+            "doc", "xls",
+        ])
         .find(|e| *e == s)
 }
 

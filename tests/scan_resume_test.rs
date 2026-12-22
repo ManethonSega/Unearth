@@ -223,6 +223,12 @@ fn legacy_checkpoint_is_replayed_before_migration() {
     assert!(carver::carve(&source, &active, &options, &NoProgress).is_err());
     assert_eq!(fs::read_to_string(&checkpoint).unwrap(), legacy);
     fs::write(&export, &first).unwrap();
+    let cancel = CancelAfterFirstChunk {
+        updates: AtomicU64::new(0),
+    };
+    assert!(carver::carve(&source, &active, &options, &cancel).is_err());
+    assert_eq!(fs::read_to_string(&checkpoint).unwrap(), legacy);
+    assert_eq!(fs::read(&export).unwrap(), first);
     let result = carver::carve(&source, &active, &options, &NoProgress).unwrap();
     assert_eq!(result.files.len(), 2);
     assert_eq!(original, same_file::Handle::from_path(&export).unwrap());

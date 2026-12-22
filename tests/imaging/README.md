@@ -97,9 +97,11 @@ temporary file tests. They do not exercise physical drives or a power cut.
 The [storage job](windows-storage.ps1) runs only on GitHub-hosted Windows
 runners. It creates private VHDX fixtures, checks the disk type, size and
 blank partition table before formatting, and exercises FAT32, exFAT, ReFS
-and loopback SMB with copy, resume and committed-byte tamper tests. The
+and loopback SMB with copy, resume and committed-byte tamper tests. Each
+volume also runs abrupt exits before and after the periodic checkpoint,
+plus v2 resume and stale-output refusal. The
 guarded disk check rejects a writable VHDX, remounts it read-only and
 compares an 8 MiB disk range against an independent SHA-256 before and
 after resume. The native scan test recreates the old Windows key, rejects
-a different same-stamp input and a changed export, then migrates a valid
+a different same-stamp input, cancellation and a changed export, then migrates a valid
 partial checkpoint without replacing the original export.

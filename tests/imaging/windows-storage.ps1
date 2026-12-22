@@ -4,6 +4,10 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'Storage fixtures require an isolated GitHub-hosted runner'
 }
 $exe = (Resolve-Path 'target\debug\unearth.exe').Path
+$build = cargo test --locked --lib --no-run --message-format=json
+if ($LASTEXITCODE) { throw 'Cannot build native crash tests' }
+$tests = @($build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.executable -and $_.profile.test } | ForEach-Object executable)
+if ($tests.Count -ne 1) { throw 'Expected a single library test binary' }
 $work = Join-Path $env:RUNNER_TEMP ("ue-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $work | Out-Null
 function Test-Image([string]$root, [string]$kind) {
@@ -28,6 +32,19 @@ function Test-Image([string]$root, [string]$kind) {
         throw "$kind unsafe tamper handling"
     }
     Write-Host "PASS $kind verified v3 copy, resume and tamper refusal"
+    $oldTemp = $env:TEMP
+    $oldTmp = $env:TMP
+    try {
+        $env:TEMP = $root
+        $env:TMP = $root
+        $checks = & ($tests[0]) --exact image::checkpoint::tests::abrupt_copy_before_and_after_periodic_checkpoint image::checkpoint::tests::v2_unchanged_resume_and_stale_v2_rejection
+        $checks | Write-Host
+        if ($LASTEXITCODE -or !($checks -match 'test result: ok. 2 passed')) { throw "$kind crash or V2 failure" }
+        Write-Host "PASS $kind crash recovery and v2 compatibility"
+    } finally {
+        $env:TEMP = $oldTemp
+        $env:TMP = $oldTmp
+    }
 }
 function Get-FixtureDisk([string]$path, [long]$size) {
     $disk = @(Get-DiskImage -ImagePath $path | Get-Disk)
@@ -39,7 +56,7 @@ function Get-FixtureDisk([string]$path, [long]$size) {
 }
 function Test-Fixture([string]$kind) {
     $path = Join-Path $work "$kind.vhdx"
-    $mb = if ($kind -eq 'ReFS') { 16384 } else { 128 }
+    $mb = if ($kind -eq 'ReFS') { 16384 } else { 384 }
     $script = Join-Path $work 'create.txt'
     "create vdisk file=""$path"" maximum=$mb type=expandable" | Set-Content $script -Encoding ascii
     diskpart.exe /s $script

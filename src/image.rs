@@ -159,6 +159,35 @@ pub fn image<S: BlockSource>(
     image_inner(src, opts, progress, None)
 }
 
+#[cfg(any(target_os = "linux", windows))]
+fn media_samples(size: u64, read: impl Fn(u64, &mut [u8]) -> Result<()>) -> Result<String> {
+    use crate::hash::{digest, to_hex, Sha256};
+    const N: u64 = 64 * 1024;
+    if size < 9 * N {
+        bail!("insufficient media for fingerprints");
+    }
+    let mut buf = vec![0; N as usize];
+    let mut h = Sha256::new();
+    let mut informative = std::collections::BTreeSet::new();
+    for i in 0..=8 {
+        let offset = if i == 8 {
+            size - N
+        } else {
+            ((size - N) / 8 * i) / N * N
+        };
+        read(offset, &mut buf).context("unreadable disk fingerprint")?;
+        if buf.iter().any(|&v| v != buf[0]) {
+            informative.insert(digest(&buf));
+        }
+        h.update(&offset.to_le_bytes());
+        h.update(&buf);
+    }
+    if informative.len() < 2 {
+        bail!("insufficient distinct media fingerprints");
+    }
+    Ok(to_hex(&h.finalize()))
+}
+
 struct Guard<'a> {
     stamp: String,
     check: &'a dyn Fn(bool) -> Result<()>,
@@ -238,19 +267,33 @@ fn image_inner<S: BlockSource>(
         reject_alias(source, &out)?;
     }
     #[cfg(windows)]
-    let windows_source = windows::protect_source(src, opts, &out, guard.is_some())?;
+    let saved_map = if opts.resume {
+        Some(windows::load_map(
+            opts.map.as_deref().context("resume requires a map")?,
+        )?)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let windows_source = windows::protect_source(
+        src,
+        opts,
+        &out,
+        guard.is_some(),
+        saved_map.as_ref().is_some_and(|saved| saved.id.is_none()),
+    )?;
+    #[cfg(windows)]
+    if windows_source.is_some() && !opts.resume {
+        let map = opts.map.as_deref().context("missing Windows map")?;
+        match fs::symlink_metadata(map) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => bail!("use a new Windows map path or resume the existing image"),
+        }
+    }
     let checkpoint = Checkpoint {
         #[cfg(windows)]
-        windows_map: std::cell::RefCell::new(if windows_source.is_some() {
-            let path = opts.map.as_deref().context("missing Windows map")?;
-            let id = windows::map_identity(path)?;
-            if !opts.resume && id.is_some() {
-                bail!("use a new Windows map path or resume the existing image");
-            }
-            id
-        } else {
-            None
-        }),
+        windows_map: std::cell::RefCell::new(saved_map.as_ref().and_then(|saved| saved.id.clone())),
         #[cfg(windows)]
         windows_source,
         #[cfg(windows)]
@@ -281,6 +324,11 @@ fn image_inner<S: BlockSource>(
             g.owner.replace(Some(owned));
             checkpoint.check(&out)?;
         }
+        #[cfg(windows)]
+        let bytes = saved_map
+            .with_context(|| format!("missing map {}", path.display()))?
+            .bytes;
+        #[cfg(not(windows))]
         let bytes = fs::read(path)?;
         if !bytes.starts_with(MAP_HEADER.as_bytes()) {
             let mut saved = V3::decode(&bytes, start, end)?;

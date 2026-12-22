@@ -463,7 +463,7 @@ unearth image '\\.\PhysicalDriveN' E:\disk.img --map E:\disk.map --guarded-devic
 
 Use a multiple of the logical sector size for reads and range boundaries.
 Windows PowerShell and the Windows Storage module supply disk identity
-and geometry. Unearth samples nine sectors through the open disk handle
+and geometry. Unearth samples nine 64 KiB windows through the open disk handle
 and checks committed readable bytes on resume. A virtual disk test cannot
 establish hardware power-loss durability or the behavior of every USB bridge.
 See [native Windows checks](tests/imaging/README.md#native-windows).
