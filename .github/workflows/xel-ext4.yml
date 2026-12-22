@@ -1,7 +1,7 @@
 name: Xel ext4 qualification
 on:
   push:
-    branches: [main, xel/ext4-metadata-only-safety]
+    branches: [main]
     paths:
       - .github/workflows/xel-ext4.yml
       - Cargo.lock
@@ -9,12 +9,38 @@ on:
       - install.sh
       - src/ext4.rs
       - src/ext4/**
+      - src/image.rs
+      - src/image/**
+      - src/json.rs
       - src/main.rs
       - src/source.rs
       - src/cli.rs
       - src/mcp.rs
       - src/recover.rs
       - tests/ext4_test.rs
+      - tests/ext4_journal_test.rs
+      - tests/imaging/**
+      - tests/xel/**
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/xel-ext4.yml
+      - Cargo.lock
+      - Cargo.toml
+      - install.sh
+      - src/ext4.rs
+      - src/ext4/**
+      - src/image.rs
+      - src/image/**
+      - src/json.rs
+      - src/main.rs
+      - src/source.rs
+      - src/cli.rs
+      - src/mcp.rs
+      - src/recover.rs
+      - tests/ext4_test.rs
+      - tests/ext4_journal_test.rs
+      - tests/imaging/**
       - tests/xel/**
   workflow_dispatch:
 permissions:
