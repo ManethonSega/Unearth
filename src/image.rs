@@ -23,10 +23,14 @@ use anyhow::{bail, Context, Result};
 use crate::carver::ProgressSink;
 
 mod checkpoint;
+#[cfg(target_os = "linux")]
+mod device;
 use crate::source::{
     check_distinct_paths, existing_file, file_stamp, reject_alias, replace_checkpoint, Source,
 };
 use checkpoint::{Pending, V3};
+#[cfg(target_os = "linux")]
+pub use device::image_device;
 
 /// How much we attempt to read (and write) per iteration.
 const IMAGE_CHUNK: usize = 4 * 1024 * 1024; // 4 MiB
@@ -136,6 +140,23 @@ pub fn image<S: BlockSource>(
     opts: &ImageOptions,
     progress: &dyn ProgressSink,
 ) -> Result<ImageStats> {
+    image_inner(src, opts, progress, None)
+}
+
+struct Guard<'a> {
+    stamp: String,
+    check: &'a dyn Fn(bool) -> Result<()>,
+    // Retain a lock across every atomic replacement, including compaction.
+    owner: std::cell::RefCell<Option<File>>,
+    output: &'a std::path::Path,
+}
+
+fn image_inner<S: BlockSource>(
+    src: &S,
+    opts: &ImageOptions,
+    progress: &dyn ProgressSink,
+    guard: Option<Guard<'_>>,
+) -> Result<ImageStats> {
     let sector = opts.sector_size.clamp(1, IMAGE_CHUNK as u64);
     let end = opts.end.unwrap_or(src.size()).min(src.size());
     let start = opts.start.min(end);
@@ -156,8 +177,15 @@ pub fn image<S: BlockSource>(
     if let (Some(source), Some(target)) = (src.backing_file(), existing_file(&opts.output)?) {
         reject_alias(source, &target)?;
     }
-    let source_stamp = src.backing_file().and_then(|file| file_stamp(file).ok());
+    let source_stamp = match &guard {
+        Some(g) => {
+            (g.check)(false)?;
+            Some(g.stamp.clone())
+        }
+        None => src.backing_file().and_then(|file| file_stamp(file).ok()),
+    };
     let checkpoint = Checkpoint {
+        guard: guard.as_ref(),
         map: opts.map.as_deref(),
         source: src.backing_file(),
         source_stamp: source_stamp.as_deref(),
@@ -165,9 +193,16 @@ pub fn image<S: BlockSource>(
         end,
     };
     // Validate the actual opened handle before truncating or copying.
-    let mut out = OpenOptions::new()
+    let mut open = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let mut out = open
         .read(true)
         .write(true)
+        .create_new(guard.is_some() && !opts.resume)
         .create(!opts.resume)
         .truncate(false)
         .open(&opts.output)
@@ -192,9 +227,15 @@ pub fn image<S: BlockSource>(
         if checkpoint.source_stamp.is_none() {
             bail!("safe resume requires an identifiable regular-file source");
         }
-        let text = fs::read_to_string(path)?;
-        if text.lines().next() == Some(checkpoint::HEADER) {
-            let mut saved = V3::parse(&text, start, end)?;
+        if let Some(g) = &guard {
+            let owned = File::open(path)?;
+            owned.try_lock().context("locking guarded map")?;
+            g.owner.replace(Some(owned));
+            checkpoint.check(&out)?;
+        }
+        let bytes = fs::read(path)?;
+        if !bytes.starts_with(MAP_HEADER.as_bytes()) {
+            let mut saved = V3::decode(&bytes, start, end)?;
             // Perform every identity/content check before mutating image or map.
             saved.verify(&checkpoint, &out)?;
             if saved.pos < end {
@@ -210,8 +251,11 @@ pub fn image<S: BlockSource>(
             v3 = Some(saved);
             result
         } else {
+            if guard.is_some() {
+                bail!("guarded device resume requires a verified v3 map");
+            }
             // Existing v2 maps keep their original strict stamp semantics.
-            let saved = parse_map(&text, start, end)?;
+            let saved = parse_map(std::str::from_utf8(&bytes)?, start, end)?;
             if Some(saved.source.as_str()) != checkpoint.source_stamp
                 || saved.output != file_stamp(&out)?
                 || out.metadata()?.len() != total
@@ -221,6 +265,11 @@ pub fn image<S: BlockSource>(
             (saved.pos, saved.bad)
         }
     } else {
+        if guard.is_some() {
+            checkpoint.check(&out)?;
+            checkpoint::output_identity(&out)
+                .context("guarded device requires a stable output identity")?;
+        }
         out.set_len(0)?;
         out.set_len(total)
             .with_context(|| format!("sizing image {}", opts.output.display()))?;
@@ -241,6 +290,9 @@ pub fn image<S: BlockSource>(
             }
         }
         if v3.is_none() {
+            if guard.is_some() {
+                bail!("guarded imaging cannot fall back to v2");
+            }
             checkpoint.save(&out, start, &[])?;
         }
         (start, Vec::new())
@@ -258,13 +310,22 @@ pub fn image<S: BlockSource>(
 
     progress.begin(total);
     let mut abs = resume_from;
-    let mut last_flush = abs;
+    // A cancelled v3 map can end inside a span. Realign once so later
+    // healthy checkpoints can use the incremental journal again.
+    let mut last_flush = if v3.is_some() {
+        abs - (abs - start) % MAP_FLUSH_INTERVAL
+    } else {
+        abs
+    };
     while abs < end {
         if progress.cancelled() {
             stats.cancelled = true;
             break;
         }
-        let want = (end - abs).min(IMAGE_CHUNK as u64) as usize;
+        let mut want = (end - abs).min(IMAGE_CHUNK as u64) as usize;
+        if v3.is_some() {
+            want = want.min((MAP_FLUSH_INTERVAL - (abs - last_flush)) as usize);
+        }
         match src.read_at(abs, &mut buf[..want]) {
             Ok(0) => bail!("source ended before the requested imaging range"),
             Ok(n) => {
@@ -272,6 +333,9 @@ pub fn image<S: BlockSource>(
                 abs += n as u64;
             }
             Err(_) => {
+                if let Some(g) = &guard {
+                    (g.check)(false)?;
+                }
                 // The block read failed; recover the good sectors around the
                 // bad one by retrying at sector granularity.
                 let block_end = abs + want as u64;
@@ -506,6 +570,7 @@ fn retry_bad_regions<S: BlockSource>(
 const MAP_HEADER: &str = "# unearth image map v2";
 
 struct Checkpoint<'a> {
+    guard: Option<&'a Guard<'a>>,
     map: Option<&'a std::path::Path>,
     source: Option<&'a File>,
     source_stamp: Option<&'a str>,
@@ -516,7 +581,19 @@ struct Checkpoint<'a> {
 impl Checkpoint<'_> {
     fn check(&self, out: &File) -> Result<()> {
         let Some(path) = self.map else { return Ok(()) };
-        if let (Some(source), Some(stamp)) = (self.source, self.source_stamp) {
+        if let Some(g) = self.guard {
+            (g.check)(false)?;
+            if file_stamp(out)? != file_stamp(&File::open(g.output)?)? {
+                bail!("guarded output was replaced");
+            }
+            if let Some(owned) = g.owner.borrow().as_ref() {
+                if file_stamp(owned)? != file_stamp(&File::open(path)?)? {
+                    bail!("guarded map was replaced");
+                }
+            } else if path.try_exists()? {
+                bail!("guarded map already exists");
+            }
+        } else if let (Some(source), Some(stamp)) = (self.source, self.source_stamp) {
             if file_stamp(source)? != stamp {
                 bail!("source changed during imaging");
             }
@@ -526,6 +603,14 @@ impl Checkpoint<'_> {
                 reject_alias(source, &sidecar)?;
             }
             reject_alias(out, &sidecar)?;
+        }
+        Ok(())
+    }
+
+    fn check_commit(&self, out: &File) -> Result<()> {
+        self.check(out)?;
+        if let Some(g) = self.guard {
+            (g.check)(true)?;
         }
         Ok(())
     }
@@ -858,6 +943,7 @@ mod tests {
             },
         ];
         let checkpoint = Checkpoint {
+            guard: None,
             map: Some(&path),
             source: None,
             source_stamp: Some("example"),

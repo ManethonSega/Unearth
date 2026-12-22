@@ -1133,3 +1133,32 @@ fn fat_short_read_leaves_no_export() {
         .contains("\"status\": \"skipped\""));
     assert_eq!(std::fs::read_dir(output).unwrap().count(), 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn guarded_device_requires_map_and_refuses_regular_files_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let image = dir.path().join("image");
+    let map = dir.path().join("map");
+    std::fs::write(&source, b"preserve").unwrap();
+    for (flags, reason) in [
+        (vec!["--resume"], "--map"),
+        (vec!["--map", "map"], "requires a Linux block device"),
+        (
+            vec!["--map", "map", "--resume"],
+            "requires a Linux block device",
+        ),
+    ] {
+        let out = Command::new(bin())
+            .current_dir(dir.path())
+            .args(["image", "source", "image", "--guarded-device"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(reason));
+        assert_eq!(std::fs::read(&source).unwrap(), b"preserve");
+        assert!(!image.exists() && !map.exists());
+    }
+}

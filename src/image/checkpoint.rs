@@ -1,6 +1,7 @@
 //! Version 3 imaging checkpoints. The map is trusted local state, not an
 //! authenticated manifest. Its checksum detects accidental map corruption.
 use super::*;
+mod journal;
 use crate::hash::{digest, to_hex, Sha256};
 use std::io::Read;
 
@@ -22,6 +23,7 @@ pub(super) struct V3 {
     pub pos: u64,
     pub bad: Vec<(u64, u64)>,
     hashes: Vec<String>,
+    journal: Option<journal::Journal>,
     pending: Vec<Pending>,
 }
 
@@ -109,11 +111,25 @@ impl V3 {
             pos: cp.start,
             bad: Vec::new(),
             hashes: Vec::new(),
+            journal: None,
             pending: Vec::new(),
         })
     }
 
+    pub fn decode(bytes: &[u8], start: u64, end: u64) -> Result<Self> {
+        if bytes.starts_with(HEADER.as_bytes()) {
+            Self::parse_snapshot(std::str::from_utf8(bytes)?, start, end)
+        } else {
+            journal::load(bytes, start, end)
+        }
+    }
+
+    #[cfg(test)]
     pub fn parse(text: &str, start: u64, end: u64) -> Result<Self> {
+        Self::decode(text.as_bytes(), start, end)
+    }
+
+    fn parse_snapshot(text: &str, start: u64, end: u64) -> Result<Self> {
         let (body, checksum) = text
             .rsplit_once("\nchecksum ")
             .context("missing v3 map checksum")?;
@@ -148,6 +164,7 @@ impl V3 {
             pos,
             bad: Vec::new(),
             hashes: Vec::new(),
+            journal: None,
             pending: Vec::new(),
         };
         let mut previous_end = start;
@@ -265,16 +282,11 @@ impl V3 {
         if file_stamp(out)? != stamp {
             bail!("image changed during resume verification");
         }
-        cp.check(out)?;
+        cp.check_commit(out)?;
         Ok(())
     }
 
-    fn persist(&self, cp: &Checkpoint<'_>, out: &File) -> Result<()> {
-        cp.check(out)?;
-        if self.output != output_identity(out)? {
-            bail!("image destination identity changed");
-        }
-        out.sync_all()?;
+    fn snapshot(&self) -> String {
         let mut text = format!(
             "{HEADER}\nsource {}\noutput {}\nstart {}\nend {}\npos {}\n",
             self.source, self.output, self.start, self.end, self.pos
@@ -290,8 +302,37 @@ impl V3 {
         }
         let sum = to_hex(&digest(text.as_bytes()));
         text.push_str(&format!("checksum {sum}\n"));
+        text
+    }
+
+    fn persist(&mut self, cp: &Checkpoint<'_>, out: &File) -> Result<()> {
         cp.check(out)?;
-        replace_checkpoint(cp.map.context("missing v3 map path")?, text.as_bytes())
+        if self.output != output_identity(out)? {
+            bail!("image destination identity changed");
+        }
+        out.sync_all()?;
+        let text = self.snapshot();
+        cp.check_commit(out)?;
+        let path = cp.map.context("missing v3 map path")?;
+        self.journal = None;
+        if self.pos < self.end
+            && (self.pos - self.start).is_multiple_of(HASH_SPAN)
+            && !self.has_pending()
+        {
+            self.journal = Some(journal::Journal::create(path, &text, cp.guard)?);
+            Ok(())
+        } else if cp.guard.is_some() {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            tmp.write_all(text.as_bytes())?;
+            journal::publish(tmp, path, cp.guard)?;
+            Ok(())
+        } else {
+            replace_checkpoint(path, text.as_bytes())
+        }
     }
 
     pub fn save_progress(
@@ -311,6 +352,10 @@ impl V3 {
         if pos == self.pos && next_bad != self.bad {
             bail!("bad regions changed without a committed write");
         }
+        let append = pos < self.end
+            && pos - self.pos == HASH_SPAN
+            && next_bad == self.bad
+            && (self.pos - self.start).is_multiple_of(HASH_SPAN);
         if pos > self.pos {
             let first = (self.pos - self.start) / HASH_SPAN;
             if !(self.pos - self.start).is_multiple_of(HASH_SPAN)
@@ -328,6 +373,15 @@ impl V3 {
             bail!("image changed during checkpoint hashing");
         }
         self.bad = next_bad;
+        if append {
+            if let Some(j) = self.journal.as_mut().filter(|j| !j.full()) {
+                cp.check_commit(out)?;
+                return j.append(
+                    cp.map.context("missing journal")?,
+                    self.hashes.last().context("missing span")?,
+                );
+            }
+        }
         self.persist(cp, out)
     }
 
@@ -529,6 +583,7 @@ mod tests {
         let source = Source::open(&input).unwrap();
         let stamp = file_stamp(source.file()).unwrap();
         let cp = Checkpoint {
+            guard: None,
             map: Some(&map),
             source: Some(source.file()),
             source_stamp: Some(&stamp),
@@ -730,6 +785,7 @@ mod tests {
         let source = Source::open(&input).unwrap();
         let stamp = file_stamp(source.file()).unwrap();
         let cp = Checkpoint {
+            guard: None,
             map: Some(&map),
             source: Some(source.file()),
             source_stamp: Some(&stamp),

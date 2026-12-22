@@ -803,6 +803,7 @@ dependencies = [
  "criterion",
  "dhat",
  "indicatif",
+ "rustix",
  "same-file",
  "tempfile",
 ]
