@@ -12,6 +12,8 @@ use anyhow::{bail, Context, Result};
 
 /// A read-only handle to a block device or disk image.
 pub struct Source {
+    #[cfg(target_os = "linux")]
+    pub(crate) protected: bool,
     file: File,
     #[cfg(target_os = "linux")]
     broker: Option<std::sync::Mutex<BrokerPage>>,
@@ -90,6 +92,19 @@ impl Source {
     /// Publish output metadata without truncating any existing file.
     pub fn write_sidecar(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         self.check_output_path(path)?;
+        #[cfg(target_os = "linux")]
+        if self.protected {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            tmp.write_all(bytes)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(path).map_err(|e| e.error)?;
+            File::open(parent)?.sync_all()?;
+            return Ok(());
+        }
         replace_checkpoint(path, bytes)
     }
 
@@ -121,10 +136,41 @@ impl Source {
         }
 
         Ok(Source {
+            #[cfg(target_os = "linux")]
+            protected: false,
             file,
             size,
             #[cfg(target_os = "linux")]
             broker: None,
+        })
+    }
+
+    /// Claim a whole Linux disk without granting write access. Kernel
+    /// exclusivity rejects mounted/busy media. Imaging also checks sysfs.
+    #[cfg(target_os = "linux")]
+    pub fn open_protected(path: &Path) -> Result<Self> {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::os::unix::fs::FileTypeExt;
+        if !fs::metadata(path)?.file_type().is_block_device() {
+            bail!("--guarded-device requires a Linux block device");
+        }
+        let mut file = File::from(
+            open(
+                path,
+                OFlags::RDONLY | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .context("claiming the unmounted source exclusively, read-only")?,
+        );
+        if !file.metadata()?.file_type().is_block_device() {
+            bail!("source changed while opening");
+        }
+        let size = file.seek(SeekFrom::End(0))?;
+        Ok(Source {
+            file,
+            size,
+            broker: None,
+            protected: true,
         })
     }
 
@@ -142,6 +188,8 @@ impl Source {
             bail!("broker stdin must be a socket");
         }
         Ok(Source {
+            #[cfg(target_os = "linux")]
+            protected: false,
             file,
             size,
             broker: Some(std::sync::Mutex::new(BrokerPage::default())),

@@ -282,7 +282,7 @@ impl V3 {
         if file_stamp(out)? != stamp {
             bail!("image changed during resume verification");
         }
-        cp.check(out)?;
+        cp.check_commit(out)?;
         Ok(())
     }
 
@@ -312,14 +312,23 @@ impl V3 {
         }
         out.sync_all()?;
         let text = self.snapshot();
-        cp.check(out)?;
+        cp.check_commit(out)?;
         let path = cp.map.context("missing v3 map path")?;
         self.journal = None;
         if self.pos < self.end
             && (self.pos - self.start).is_multiple_of(HASH_SPAN)
             && !self.has_pending()
         {
-            self.journal = Some(journal::Journal::create(path, &text)?);
+            self.journal = Some(journal::Journal::create(path, &text, cp.guard)?);
+            Ok(())
+        } else if cp.guard.is_some() {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            tmp.write_all(text.as_bytes())?;
+            journal::publish(tmp, path, cp.guard)?;
             Ok(())
         } else {
             replace_checkpoint(path, text.as_bytes())
@@ -366,7 +375,7 @@ impl V3 {
         self.bad = next_bad;
         if append {
             if let Some(j) = self.journal.as_mut().filter(|j| !j.full()) {
-                cp.check(out)?;
+                cp.check_commit(out)?;
                 return j.append(
                     cp.map.context("missing journal")?,
                     self.hashes.last().context("missing span")?,
@@ -574,6 +583,7 @@ mod tests {
         let source = Source::open(&input).unwrap();
         let stamp = file_stamp(source.file()).unwrap();
         let cp = Checkpoint {
+            guard: None,
             map: Some(&map),
             source: Some(source.file()),
             source_stamp: Some(&stamp),
@@ -775,6 +785,7 @@ mod tests {
         let source = Source::open(&input).unwrap();
         let stamp = file_stamp(source.file()).unwrap();
         let cp = Checkpoint {
+            guard: None,
             map: Some(&map),
             source: Some(source.file()),
             source_stamp: Some(&stamp),

@@ -46,8 +46,41 @@ fn parse_header(page: &[u8], slot: usize) -> Option<(usize, usize, String)> {
     Some((generation, offset, chain.to_owned()))
 }
 
+pub(super) fn publish(
+    tmp: tempfile::NamedTempFile,
+    path: &Path,
+    guard: Option<&Guard<'_>>,
+) -> Result<File> {
+    tmp.as_file().sync_all()?;
+    let file = if let Some(g) = guard {
+        tmp.as_file().try_lock()?;
+        let mut owner = g.owner.borrow_mut();
+        let file = if let Some(old) = owner.as_ref() {
+            if file_stamp(old)? != file_stamp(&File::open(path)?)? {
+                bail!("map ownership changed");
+            }
+            tmp.persist(path)
+        } else {
+            tmp.persist_noclobber(path)
+        }
+        .map_err(|e| e.error)?;
+        *owner = Some(file.try_clone()?);
+        file
+    } else {
+        tmp.persist(path).map_err(|e| e.error)?
+    };
+    #[cfg(unix)]
+    File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?
+    .sync_all()?;
+    Ok(file)
+}
+
 impl Journal {
-    pub(super) fn create(path: &Path, snapshot: &str) -> Result<Self> {
+    pub(super) fn create(path: &Path, snapshot: &str, guard: Option<&Guard<'_>>) -> Result<Self> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -59,10 +92,7 @@ impl Journal {
         tmp.write_all(&[b' '; PAGE])?;
         tmp.write_all(snapshot.as_bytes())?;
         tmp.write_all(&vec![b' '; offset - BASE - snapshot.len()])?;
-        tmp.as_file().sync_all()?;
-        let file = tmp.persist(path).map_err(|e| e.error)?;
-        #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
+        let file = publish(tmp, path, guard)?;
         Ok(Self {
             file,
             offset,
@@ -106,7 +136,9 @@ impl Journal {
 pub(super) fn load(bytes: &[u8], start: u64, end: u64) -> Result<V3> {
     let slots = bytes.get(..BASE).context("truncated journal")?;
     let (generation, offset, expected) = slots
-        .chunks_exact(PAGE)
+        .as_chunks::<PAGE>()
+        .0
+        .iter()
         .enumerate()
         .filter_map(|(i, p)| parse_header(p, i))
         .max_by_key(|s| s.0)
@@ -123,7 +155,7 @@ pub(super) fn load(bytes: &[u8], start: u64, end: u64) -> Result<V3> {
     if state.has_pending() || !(state.pos - start).is_multiple_of(HASH_SPAN) {
         bail!("invalid incremental base");
     }
-    for (i, page) in bytes[offset..stop].chunks_exact(PAGE).enumerate() {
+    for (i, page) in bytes[offset..stop].as_chunks::<PAGE>().0.iter().enumerate() {
         let hash = std::str::from_utf8(&page[..64])?;
         if !is_hash(hash)
             || page[64..PAGE - 1].iter().any(|&b| b != b' ')
@@ -154,11 +186,33 @@ mod tests {
     }
 
     #[test]
+    fn guarded_map_claim_and_replacement_are_exclusive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("map");
+        let g = Guard {
+            stamp: "mock".into(),
+            owner: std::cell::RefCell::new(None),
+            output: &path,
+            check: &|_| Ok(()),
+        };
+        fs::write(&path, b"unrelated").unwrap();
+        assert!(Journal::create(&path, &base(1), Some(&g)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+        fs::rename(&path, tmp.path().join("other")).unwrap();
+        let mut j = Journal::create(&path, &base(1), Some(&g)).unwrap();
+        assert!(File::open(&path).unwrap().try_lock().is_err());
+        fs::rename(tmp.path().join("other"), &path).unwrap();
+        assert!(j.append(&path, &checksum(b"more")).is_err());
+        assert!(Journal::create(&path, &base(2), Some(&g)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+    }
+
+    #[test]
     fn torn_slots_records_and_corruption() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("map");
         let end = 4 * HASH_SPAN;
-        let mut j = Journal::create(&path, &base(end)).unwrap();
+        let mut j = Journal::create(&path, &base(end), None).unwrap();
         j.append(&path, &checksum(b"one")).unwrap();
         let before = fs::read(&path).unwrap();
         j.append(&path, &checksum(b"two")).unwrap();
@@ -199,7 +253,7 @@ mod tests {
             HASH_SPAN * 4
         };
         let mut snapshot = base(end);
-        let mut j = Journal::create(&path, &snapshot).unwrap();
+        let mut j = Journal::create(&path, &snapshot, None).unwrap();
         let mut written = j.offset;
         let mut compactions = 0;
         for i in 1..=end / HASH_SPAN {
@@ -207,7 +261,7 @@ mod tests {
                 let state = load(&fs::read(&path).unwrap(), 0, end).unwrap();
                 assert_eq!(state.pos, (i - 1) * HASH_SPAN);
                 snapshot = state.snapshot();
-                j = Journal::create(&path, &snapshot).unwrap();
+                j = Journal::create(&path, &snapshot, None).unwrap();
                 written += j.offset;
                 compactions += 1;
             }

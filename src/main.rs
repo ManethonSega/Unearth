@@ -1429,7 +1429,18 @@ fn image(args: ImageArgs) -> Result<()> {
     use unearth::image::{self, ImageOptions};
 
     let started = std::time::Instant::now();
-    let source = Source::open(&args.source)?;
+    let source = if args.guarded_device {
+        #[cfg(target_os = "linux")]
+        {
+            Source::open_protected(&args.source)?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            anyhow::bail!("--guarded-device requires Linux");
+        }
+    } else {
+        Source::open(&args.source)?
+    };
     eprintln!(
         "Source: {} ({})",
         args.source.display(),
@@ -1470,7 +1481,18 @@ fn image(args: ImageArgs) -> Result<()> {
         Box::new(Bar::new())
     };
 
-    let stats = image::image(&source, &opts, progress.as_ref())?;
+    let stats = if args.guarded_device {
+        #[cfg(target_os = "linux")]
+        {
+            image::image_device(&source, &opts, progress.as_ref(), args.summary.as_deref())?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            anyhow::bail!("--guarded-device requires Linux");
+        }
+    } else {
+        image::image(&source, &opts, progress.as_ref())?
+    };
 
     eprintln!();
     if stats.cancelled {
