@@ -379,11 +379,29 @@ fail are left as zero-filled holes and reported (and the command exits non-zero
 so the partial image is obvious). Zero runs are skipped, so an image of a
 mostly-empty drive stays small on a filesystem that supports sparse files.
 
-Use `--map` to record durable progress and unreadable regions. Automatic resume
-requires an unchanged regular-file source, the saved output and a v2 map with
-the same byte range. The map for raw devices can still be used to inspect
-progress. A legacy map or a file changed after the last committed checkpoint
-requires a fresh copy. A rejected resume preserves the existing files.
+Use `--map` to record durable progress and unreadable regions. New imaging
+maps use v3 on Unix filesystems that provide a stable file identity including
+creation time. Resume requires the original, unchanged regular-file source,
+the same output file and the same byte range. The initial checkpoint is saved
+before copying, followed by checkpoints every 64 MiB and on cancellation or
+completion. SHA-256 hashes of committed spans are checked on resume. A dirty
+uncommitted tail is truncated and extended before recopying, including sparse
+zeros and unreadable holes. A bounded redo record in the map protects recovered
+sectors during retries, so an interrupted retry can be replayed.
+
+Keep the map together with the image and protect it from modification or
+disclosure. It contains hashes and may temporarily contain recovered sector
+bytes. Its checksum detects accidental corruption but is not authentication.
+Resume verifies the complete committed prefix once. New checkpoints hash only
+new or affected spans; the map itself is atomically rewritten. The source and
+output must not be modified by other software during imaging.
+
+Existing v2 maps, and new maps on platforms/filesystems without the required
+identity, retain the strict timestamp-based resume checks. A changed output
+with a v2 map or an unsupported legacy map requires a fresh copy. Raw devices
+can record progress but cannot automatically resume. Validation failures
+preserve the existing image and map. The crash-recovery guarantee begins after
+the initial checkpoint is durable and depends on filesystem sync semantics.
 
 ```sh
 unearth image card.img copy.img --map copy.map
