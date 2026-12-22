@@ -92,7 +92,7 @@ def detach(proc):
 
 
 def boot(args, folder, protocol, script, *, sector=512, physical=4096, port=1,
-         wwn=WWN, name="", cut=False, detach_device=False, expected=None, source="source"):
+         wwn=WWN, name="", cut=False, detach_device=False, expected=None, source="source", fault_config=None, read_bps=None):
     guest = folder / "guest"
     init = guest / "init"
     # Explicitly set native sector-size; test the 4Kn refusal separately.
@@ -106,13 +106,15 @@ def boot(args, folder, protocol, script, *, sector=512, physical=4096, port=1,
     serial = folder / "serial.log"
     serial.unlink(missing_ok=True)
     monitor = folder / "monitor.log"
+    backend = source if fault_config is None else f"blkdebug:{fault_config}:{source}"
+    throttle = "" if read_bps is None else f",bps_rd={read_bps}"
     cmd = ["qemu-system-x86_64", "-m", "512", "-nodefaults", "-no-reboot",
            "-display", "none", "-serial", "file:serial.log", "-kernel", str(args.kernel),
            "-initrd", "initrd", "-append", "console=ttyS0 quiet panic=-1",
            "-qmp", "stdio",
            "-device", "qemu-xhci,id=xhci",
            "-drive", "file=target,format=raw,if=virtio,cache=writeback",
-           "-drive", f"file={source},format=raw,if=none,id=src,readonly=on",
+           "-drive", f"file={backend},format=raw,if=none,id=src,readonly=on{throttle}",
            "-device", f"usb-{protocol},id=usbbridge,bus=xhci.0,port={port}",
            "-device", f"scsi-hd,bus=usbbridge.0,drive=src,scsi-id=0,lun=0,wwn={wwn},serial=UE-89001,logical_block_size={sector},physical_block_size={physical}"]
     for flag in ("bios", "firmware"):
@@ -145,7 +147,8 @@ def boot(args, folder, protocol, script, *, sector=512, physical=4096, port=1,
                             for line in monitor.read_text().splitlines() if line.startswith("{")):
         raise RuntimeError("QMP did not confirm device removal")
     log += monitor.read_text().splitlines()
-    assert original == sparse_digest(folder / source), "source changed"
+    if original != sparse_digest(folder / source):
+        raise RuntimeError("source changed")
     passed = (rc == -9 and "CUT_NOW" in log) if cut else (
         rc == 0 and "TEST_PASSED" in log and "TEST_FAILED" not in log)
     if detach_device:

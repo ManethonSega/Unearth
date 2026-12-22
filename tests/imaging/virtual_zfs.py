@@ -52,7 +52,7 @@ refuse() {
     test "$before" = "$(sha256sum /disk/image /disk/map)" || fail
 }
 """
-CREATE = """
+CREATE_POOL = """
 test "$(cat /sys/block/${source##*/}/ro)" = 1 || fail
 members=""
 for i in $(seq 1 11); do
@@ -78,6 +78,8 @@ grep -q 'ZFS dataset must be writable' /tmp/refuse || fail
 test ! -e /disk/image && test ! -e /disk/map || fail
 zfs set readonly=off ue || fail
 zfs create -o mountpoint=none ue/aux || fail
+"""
+CREATE = CREATE_POOL + """
 # Record the original anonymous device ID and make that note durable.
 stat -c %d /disk >/disk/old-dev || fail
 sync
@@ -137,6 +139,60 @@ zpool export ue || fail
 echo TEST_PASSED
 poweroff -f
 """
+ADVANCED = """
+run || fail
+check_image
+replacement=$(find_disk 5000123456789ac8) || fail
+member1=$(find_disk 5000123456789abd) || fail
+# Replace a failed virtual member with an independent, newly generated disk.
+zpool offline ue "$member1" || fail
+refuse
+zpool replace -w ue "$member1" "$replacement" || fail
+zpool status -P -L ue || fail
+test "$(zpool list -H -o health ue)" = ONLINE || fail
+zpool status -P -L ue | grep -q "$replacement" || fail
+check_image
+echo RESILVER_VERIFIED
+run --resume || fail
+check_image
+# With one device reporting checksum failures, the redundant pool must
+# retain readable data. zinject is an error model, not physical bit rot.
+zinject -d "$replacement" -e corrupt -T read -f 100 ue || fail
+zpool scrub -w ue || fail
+zpool status -P -L ue || fail
+zpool status -P -L ue | awk -v dev="$replacement" '$1==dev && $5+0>0 {found=1} END {exit !found}' || fail
+check_image
+before=$(sha256sum /disk/image /disk/map) || fail
+if run --resume; then fail; fi
+test "$before" = "$(sha256sum /disk/image /disk/map)" || fail
+echo CHECKSUM_FAULT_REFUSED
+zinject -c all || fail
+# Injection can leave parity damage that is repaired by the next scrub.
+# Do not clear the counters until a subsequent scrub reports zero repairs,
+# no data errors and the independent image hash is still exact.
+clean=0
+for attempt in 1 2 3; do
+    zpool scrub -w ue || fail
+    status=$(zpool status -P -L ue) || fail
+    echo "$status"
+    check_image
+    if echo "$status" | grep -q 'scrub repaired 0B.*with 0 errors' &&
+       echo "$status" | grep -q 'errors: No known data errors'; then
+        clean=1
+        break
+    fi
+done
+test "$clean" = 1 || fail
+zpool clear ue || fail
+zpool status -P -L ue || fail
+run --resume || fail
+check_image
+echo CLEAN_POOL_RESUME_VERIFIED
+zpool export ue || fail
+echo TEST_PASSED
+poweroff -f
+"""
+
 MISSING = """
 zpool import -d /dev
 if zpool import -f -d /dev ue; then fail; fi
@@ -147,10 +203,10 @@ poweroff -f
 """
 
 
-def boot(args, folder, script, missing=0):
+def boot(args, folder, script, missing=0, extra=0):
     guest = folder / "guest"
     init = guest / "init"
-    init.write_text((INIT + f"for i in $(seq 1 30); do test $(ls /sys/block | grep -c '^sd') -eq {12-missing} && break; sleep 1; done\n" + script).replace("@SOURCE_SHA@", digest(folder / "source")))
+    init.write_text((INIT + f"for i in $(seq 1 30); do test $(ls /sys/block | grep -c '^sd') -eq {12-missing+extra} && break; sleep 1; done\n" + script).replace("@SOURCE_SHA@", digest(folder / "source")))
     init.chmod(0o755)
     paths = sorted(str(p.relative_to(guest)) for p in guest.rglob("*"))
     with (folder / "initrd").open("wb") as stream:
@@ -164,7 +220,7 @@ def boot(args, folder, script, missing=0):
         cmd += ["-bios", str(args.bios)]
     if args.firmware:
         cmd += ["-L", str(args.firmware)]
-    for i in range(12-missing):
+    for i in range(12-missing+extra):
         name = "source" if i == 0 else f"member{i}"
         cmd += ["-drive", f"file={name},format=raw,if=none,id=d{i},readonly={'on' if i==0 else 'off'},cache=writeback",
                 "-device", f"scsi-hd,bus=scsi.0,drive=d{i},scsi-id={i},wwn=0x{0x5000123456789abc+i:016x},serial=UE-{89001+i}"]
@@ -203,6 +259,7 @@ def main():
         parser.add_argument("--"+key, type=Path, required=key not in ("bios", "firmware"))
     parser.add_argument("--member-bytes", type=int, choices=(512*MIB, 4*10**12),
                         default=4*10**12, help="sparse capacity of each of the 11 virtual data disks")
+    parser.add_argument("--advanced", action="store_true", help="focused replacement/resilver and corruption controls instead of F-J replay")
     args = parser.parse_args()
     for key, path in vars(args).items():
         if isinstance(path, Path):
@@ -212,7 +269,7 @@ def main():
         guest = folder / "guest"
         guest_files(args, guest, MODULES)
         (guest / "sbin").mkdir()
-        for tool in ("zpool", "zfs", "mount.zfs"):
+        for tool in ("zpool", "zfs", "mount.zfs", *(("zinject",) if args.advanced else ())):
             copy_tool(args.zfs_root / "sbin" / tool, "sbin/"+tool, guest)
         with (folder / "source").open("xb") as f:
             f.truncate(96*MIB)
@@ -227,14 +284,24 @@ def main():
             if member.stat().st_blocks * 512 > MIB:
                 raise RuntimeError("virtual member is not sparse")
         print(f"11 generated virtual members of {args.member_bytes} bytes each", flush=True)
-        boot(args, folder, CREATE)
-        if digest(folder / "source") != original:
-            raise RuntimeError("source changed")
-        report = boot(args, folder, RESUME)
-        for marker in ("RESUME_VERIFIED", "QUOTA_REFUSAL", "POOL_MEMBER_REFUSED", "ONE_MEMBER_OFFLINE", "TWO_MEMBERS_OFFLINE", "SCRUB_VERIFIED"):
-            if marker not in report:
-                raise RuntimeError("missing " + marker)
-        boot(args, folder, MISSING, missing=3)
+        if args.advanced:
+            with (folder / "member12").open("xb") as f:
+                f.truncate(args.member_bytes)
+            # Reuse the pool creation and pre-write controls, then acquire and
+            # test replacement in this guest. No need to rerun F-J boots.
+            report = boot(args, folder, CREATE_POOL + ADVANCED, extra=1)
+            for marker in ("RESILVER_VERIFIED", "CHECKSUM_FAULT_REFUSED", "CLEAN_POOL_RESUME_VERIFIED"):
+                if marker not in report:
+                    raise RuntimeError("missing " + marker)
+        else:
+            boot(args, folder, CREATE)
+            if digest(folder / "source") != original:
+                raise RuntimeError("source changed")
+            report = boot(args, folder, RESUME)
+            for marker in ("RESUME_VERIFIED", "QUOTA_REFUSAL", "POOL_MEMBER_REFUSED", "ONE_MEMBER_OFFLINE", "TWO_MEMBERS_OFFLINE", "SCRUB_VERIFIED"):
+                if marker not in report:
+                    raise RuntimeError("missing " + marker)
+            boot(args, folder, MISSING, missing=3)
         if digest(folder / "source") != original:
             raise RuntimeError("source changed")
         print("11-member RAIDZ2 storage-stack qualification passed; source unchanged", flush=True)

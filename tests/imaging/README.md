@@ -213,3 +213,10 @@ virtual disks, disable network exposure except an isolated test client, and
 repeat the acquisition, resume, import, quota and data verification checks
 using the same fixture hashes. Never run pool creation, offline or failure
 injection commands on a production appliance.
+
+## Stage K-V additional virtual qualification
+
+See [Stage K-V procedures and verified results](STAGE_K_V.md). These are
+one-shot supplemental lab checks. The completed virtual scope is approved;
+the full 4 TB traversal and installed TrueNAS appliance tests are explicitly
+deferred by the maintainer, not counted as passed. Stage K-P was not started.

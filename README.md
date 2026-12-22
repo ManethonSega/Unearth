@@ -24,11 +24,26 @@ and OpenZFS 2.3.4 tools passed an eleven-member RAIDZ2 test with 4 TB virtual
 members, including a guest cut, remount with changed device ID, quota
 exhaustion, one/two offline members, a clean scrub and refusal to import
 with three missing. The source was unchanged. This tests virtual capacity,
-not sustained 4 TB imaging or real power loss. Full installed TrueNAS appliance qualification remains outstanding; Stage K (physical hardware) was not started.
+not sustained 4 TB imaging or real power loss. Full installed TrueNAS appliance qualification is deferred; Stage K-P (physical hardware) was not started.
 
 **Post-merge CI:** [Linux](https://github.com/ManethonSega/Unearth/actions/runs/51043369581) passed 575 instrumented tests, [native Windows](https://github.com/ManethonSega/Unearth/actions/runs/51043369479) passed 577 stable tests and 28 Rust 1.89 imaging tests, and [ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/51043369496) passed 11 journal cases and 10 correlation cases. Windows virtual storage and guarded disk tests also passed. All Rust test runs reported zero failures and zero ignored tests; counts overlap. The original metadata-only `Botein.txt` positive gate remains unmet; the reference-backed candidate is byte-exact and still labeled unverified.
 
 [Qualification methods and limits](tests/imaging/README.md#stages-f-to-j-virtual-hardware-laboratory) · [Verification on main](FORK_STATUS.md#pr-14-verification)
+
+## Stage K-V: approved virtual qualification scope (PR #16)
+
+New opt-in laboratory tests extend the earlier virtual limits. Full-span
+2 GiB sparse and dense imaging and resume matched independent SHA-256 hashes.
+Five USB fault controls, five storage-crash controls, and a 4 TB-member
+RAIDZ2 replacement, resilver and checksum-repair exercise passed. The source
+remained unchanged. A stronger K.1 evidence check also validated coverage
+and checksum of the 32-span V3 checkpoint on the 2 GiB control. The virtual qualification
+scope is closed by maintainer approval. The full 4 TB logical traversal and
+installed TrueNAS appliance tests were explicitly deferred, not passed; only
+the appliance fixture, command plan and resource preflight were verified.
+No physical hardware tests were started, and runtime Rust code is unchanged.
+
+[Procedures and evidence](tests/imaging/STAGE_K_V.md)
 
 ## Earlier Windows improvements
 
