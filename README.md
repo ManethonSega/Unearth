@@ -865,6 +865,10 @@ files — less noise and a faster scan. It reads the filesystem's allocation map
 (FAT, exFAT, ext2/3/4, NTFS, HFS+); when no map is available it carves the whole
 source and says so. It cannot be combined with `--resume`.
 
+On Windows, older scan checkpoints created without volume and file IDs
+require a fresh scan. This change affects carving only. Existing v2 imaging
+maps keep their original format.
+
 To resume carving, use a v2 checkpoint with an unchanged regular-file source,
 the same output directory and scan options, and intact previously exported
 files. Unearth validates the checkpoint and exports before skipping bytes.

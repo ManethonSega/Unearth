@@ -1074,6 +1074,31 @@ fn scan_resume_checks_input_and_existing_exports() {
     let checkpoint = tmp.path().join("scan.checkpoint");
     std::fs::write(&first, b"%PDF-1.0\n% disposable scan case\n%%EOF\n").unwrap();
     std::fs::copy(&first, &second).unwrap();
+    #[cfg(windows)]
+    {
+        use std::fs::{FileTimes, OpenOptions};
+        use std::os::windows::fs::FileTimesExt;
+        // Force the timestamp collision which previously allowed a different
+        // source to resume. The two files also have identical content.
+        let meta = first.metadata().unwrap();
+        let times = FileTimes::new()
+            .set_created(meta.created().unwrap())
+            .set_modified(meta.modified().unwrap());
+        OpenOptions::new()
+            .write(true)
+            .open(&second)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+        assert_eq!(
+            meta.created().unwrap(),
+            second.metadata().unwrap().created().unwrap()
+        );
+        assert_eq!(
+            meta.modified().unwrap(),
+            second.metadata().unwrap().modified().unwrap()
+        );
+    }
     let first = first.to_str().unwrap();
     let second = second.to_str().unwrap();
     let output = output.to_str().unwrap();

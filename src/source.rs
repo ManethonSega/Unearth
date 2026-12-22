@@ -83,6 +83,25 @@ impl Source {
         &self.file
     }
 
+    /// Scan keys must distinguish independent files even when Windows copies
+    /// retain timestamps. Do not change legacy v2 imaging stamp serialization.
+    pub(crate) fn scan_stamp(&self) -> Result<String> {
+        let stamp = file_stamp(&self.file)?;
+        #[cfg(windows)]
+        {
+            let info = winapi_util::file::information(&self.file)?;
+            let volume = info.volume_serial_number();
+            let index = info.file_index();
+            if volume == 0 || index == 0 || !winapi_util::file::typ(&self.file)?.is_disk() {
+                bail!("scan checkpoint requires an identifiable Windows disk file");
+            }
+            let path = fs::canonicalize(&self.path)?;
+            Ok(format!("win:{volume}:{index}:{stamp}:{path:?}"))
+        }
+        #[cfg(not(windows))]
+        Ok(stamp)
+    }
+
     /// Reject a destination that resolves to the already-open source.
     pub fn check_output_path(&self, path: &Path) -> Result<()> {
         if let Some(target) = existing_file(path)? {

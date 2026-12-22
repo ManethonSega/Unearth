@@ -60,6 +60,10 @@ map claim and write-through replacement protect checkpoint transitions.
 Stage E retains v2 compatibility and does not enable Windows physical drive
 resume. See [usage](README.md#image-a-failing-drive-first-recommended) and
 [Windows verification](tests/imaging/README.md#native-windows).
+Native testing also exposed a scan checkpoint collision when two files had
+the same length and timestamps. Windows scan keys now include the canonical
+path, volume serial and file ID. Earlier Windows scan keys require a fresh
+scan. MCP test requests now JSON-encode Windows paths.
 The historical PR #8 results below predate these changes.
 
 ## PR #8 crash resume and Unicode
