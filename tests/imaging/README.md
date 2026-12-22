@@ -217,5 +217,6 @@ injection commands on a production appliance.
 ## Stage K-V additional virtual qualification
 
 See [Stage K-V procedures and verified results](STAGE_K_V.md). These are
-one-shot supplemental lab checks with explicit gates for the unexecuted
-full 4 TB traversal and complete TrueNAS appliance installation.
+one-shot supplemental lab checks. The completed virtual scope is approved;
+the full 4 TB traversal and installed TrueNAS appliance tests are explicitly
+deferred by the maintainer, not counted as passed. Stage K-P was not started.

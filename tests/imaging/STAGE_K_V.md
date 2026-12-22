@@ -6,6 +6,17 @@ execution is involved. Stage K-P is outside this scope. The previous
 [F-J qualification](README.md#stages-f-to-j-virtual-hardware-laboratory)
 remains applicable; the new tests do not alter the Rust imaging engine.
 
+## Scope closure, 22 December 2026
+
+The maintainer approved closing the completed virtual qualification scope and
+merging the laboratory improvements without the two cloud-dependent tests.
+K.1 is qualified at the bounded full-span and high-offset virtual coverage
+described here and in Stages F/G, not for a complete 4 TB traversal. K.2,
+K.3 and K.4 passed. K.5 is qualified only for fixture generation, isolation
+and preflight, not operation of an installed appliance. Both deferred tests
+remain available as opt-in procedures for future qualification; neither is
+reported as a pass. No timer, paid cloud resource or Stage K-P work was started.
+
 ## K.1: complete logical acquisition
 
 ```sh
@@ -73,8 +84,8 @@ omitted to meet a cloud runtime limit.
 
 Focused local verification of this stronger evidence gate passed three unit
 tests (including incomplete or invalid maps), plus the full 2 GiB sparse
-acquisition and resume with the unchanged reference SHA-256 and 32 verified
-V3 span records. This does not substitute for the 4 TB run.
+acquisition and resume with the unchanged reference SHA-256, full 32-span V3
+coverage and valid map checksum. This does not substitute for the 4 TB run.
 
 For K.5, use the same host's actual KVM access and the procedure below, with
 the verified original ISO. Only loopback guest console and service endpoints
@@ -195,11 +206,11 @@ The harnesses are additional opt-in fixtures, not a change to the default recove
 | --- | --- |
 | K.1, bounded full-span test | 2,147,483,648 bytes copied and reverified; SHA-256 `9a06e901056f23e5b718d0f70fca68ffa608f33c854e4b88ec648cdeedeccc8b`. Initial copy 11.90 s (172.14 MiB/s logical), complete resume verification 8.52 s, peak child RSS 12,672 KiB, 2,166,784 allocated output bytes, final map 2,488 bytes. Source unchanged. |
 | K.1, dense 2 GiB | All 2,147,483,648 bytes allocated and copied; SHA-256 `00c161d4abb76c0e7e610e809a1c161a6ded360549cb6f1c5e320119545d89d8`. Copy 12.94 s (158.24 MiB/s), complete resume verification 9.14 s, peak child RSS 13,412 KiB. Source unchanged. |
-| K.1, 4 TB full logical run | **Incomplete.** The local attempt created the full sparse source but was terminated before initial SHA-256 completed. At the measured rate initial traversal alone would take approximately 6.2 hours, excluding hashing, retries and resume. Prior high-offset F/G tests are not a full traversal. A persistent cloud host is required for the uninterrupted benchmark. |
+| K.1, 4 TB full logical run | **Deferred by maintainer; not passed.** The local attempt created the full sparse source but was terminated before initial SHA-256 completed. At the measured rate initial traversal alone would take approximately 6.2 hours, excluding hashing, retries and resume. Prior high-offset F/G tests are not a full traversal. An uninterrupted, suitably provisioned host is required. |
 | K.2 | Five passed: exact 4 KiB EIO report with nonzero exit; four KiB recovered on retry with no remaining bad regions; capacity change and sector geometry change refused with unchanged saved hashes; 8 MiB throttled copy matched. Source unchanged in all boots. |
 | K.3 | Five passed: initial and periodic durable-prefix replays (96 MiB and 32 MiB copied), both headers invalid refusal, committed-byte corruption refusal, stale tail byte-exact recopy. Refusals did not modify the affected files; source unchanged. |
 | K.4 | Actual TrueNAS 25.10.2 kernel and OpenZFS 2.3.4, 11 sparse 4 TB members and one independent replacement. 344 KiB resilvered with zero errors; the corruption injection produced 12 checksum errors on the replacement and the scrub repaired 56 KiB with no known data errors. The complete 96 MiB image remained exact; guarded resume was refused while counters remained nonzero. After removing the injector, the clean scrub reported 0 B repaired and zero errors, counters were cleared and resume passed byte verification. Source unchanged. |
 | K.5, fixture/preflight | Three focused tests passed: generated disk capacity and identity with independent source hash, isolated command plan and symlink refusal, invalid ISO refused. Host preflight reported 4,537,962,496 available RAM bytes, 10,698,211,328 free disk bytes, no KVM, no supplied ISO. |
-| K.5, installed appliance | **Not executed.** The helper and documented procedure are ready for a properly provisioned host, not evidence that middleware/SMB/installation passed. The earlier exact TrueNAS kernel/OpenZFS testing remains valid. |
+| K.5, installed appliance | **Deferred by maintainer; not executed.** The helper and documented procedure are ready for a properly provisioned host, not evidence that middleware/SMB/installation passed. The earlier exact TrueNAS kernel/OpenZFS testing remains valid. |
 
 No physical hardware was accessed and no scheduled automation was created.

@@ -4,15 +4,34 @@
 
 [Results on main](#verification-on-main) · [Changes since 0.4.1](#changes-since-upstream-041) · [Imaging guide](README.md#image-a-failing-drive-first-recommended) · [ext4 recovery guide](README.md#review-unverified-ext4-metadata-candidates) · [Remaining limits](#remaining-limits)
 
-## Stage K-V qualification candidate
+## Stage K-V qualification closure (PR #16)
 
 The [supplemental qualification record](tests/imaging/STAGE_K_V.md) records
 the bounded 2 GiB dense/sparse benchmark, advanced USB and durable replay
 controls, simulated RAIDZ2 replacement and corruption repair, plus the full
 appliance VM fixture/preflight. Runtime Rust code is unchanged from the
-PR #14 merge; there is no new data-recovery claim. Full logical 4 TB
-traversal and installed TrueNAS appliance testing could not be completed
-in this lab and remain explicit gates. Stage K-P was not started.
+PR #14 merge; there is no new data-recovery claim. The maintainer approved
+closure of the completed virtual work on 22 December 2026 and deferred the
+cloud-dependent full logical 4 TB traversal and installed TrueNAS appliance
+tests. Neither deferred test is qualified or a gate for merging these lab
+harnesses. Stage K-P was not started.
+
+| Activity | Disposition |
+| --- | --- |
+| K.1 | Complete sparse and dense 2 GiB copy and resume passed; V3 coverage and checksum validated on the 32-span sparse control. Full 4 TB traversal deferred after the local attempt was interrupted. |
+| K.2 | All five advanced USB controls passed. |
+| K.3 | All five crash and durable-write replay controls passed. |
+| K.4 | RAIDZ2 replacement, resilver, checksum corruption, scrub and healthy resume passed. |
+| K.5 | All three appliance fixture and preflight tests passed; the installed appliance test is deferred. |
+
+The original PR head `6d09d265eceb661f4719c97c5c6001c10597333f` passed
+[Linux CI](https://github.com/ManethonSega/Unearth/actions/runs/51048287927),
+[Windows qualification](https://github.com/ManethonSega/Unearth/actions/runs/51048287878)
+and [ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/51048287957).
+The later changes are confined to the K.1 test harness, focused tests and
+documentation, not the runtime. Three K.1 evidence tests and the complete
+2 GiB sparse control passed after the harness was strengthened. The original
+metadata-only `Botein.txt` positive gate remains unmet as documented below.
 
 ## Verification on main
 
@@ -61,7 +80,7 @@ The [release workflow](https://github.com/ManethonSega/Unearth/actions/runs/5104
 
 This does not qualify 4 TB sequential physical-media throughput or full
 logical-pool capacity, real USB bridge firmware, or physical power loss.
-Stage K was not started.
+Stage K-P, the physical hardware stage, was not started.
 
 ### PR #12 verification
 
