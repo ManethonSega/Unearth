@@ -42,8 +42,12 @@ jobs:
       - name: Native regression including crash and retry subprocesses
         run: cargo test --workspace --locked --no-fail-fast
       - name: Windows lint
+        if: ${{ !cancelled() }}
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Install minimum Rust toolchain
+        if: ${{ !cancelled() }}
         run: rustup toolchain install 1.89.0-x86_64-pc-windows-msvc --profile minimal
       - name: Windows imaging on Rust 1.89
-        run: cargo +1.89.0-x86_64-pc-windows-msvc test --locked --lib image::
+        if: ${{ !cancelled() }}
+        run: |
+          cargo +1.89.0-x86_64-pc-windows-msvc test --locked --lib image::
