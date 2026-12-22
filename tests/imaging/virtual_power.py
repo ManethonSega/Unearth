@@ -67,7 +67,7 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def guest_files(args, guest):
+def guest_files(args, guest, extra_modules=()):
     for directory in ("bin", "dev", "sys", "proc", "tmp", "disk"):
         (guest / directory).mkdir(parents=True)
     shutil.copy(args.busybox, guest / "bin/busybox")
@@ -78,9 +78,11 @@ def guest_files(args, guest):
             target = guest / lib.lstrip("/")
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(lib, target)
-    for module in ("scsi_common", "scsi_mod", "sd_mod", "virtio_scsi", "virtio_blk"):
-        path, = args.modules.rglob(module + ".ko.xz")
-        (guest / (module + ".ko")).write_bytes(lzma.decompress(path.read_bytes()))
+    for module in ("scsi_common", "scsi_mod", "sd_mod", "virtio_scsi", "virtio_blk", *extra_modules):
+        paths = list(args.modules.rglob(module + ".ko.xz")) + list(args.modules.rglob(module + ".ko"))
+        path, = paths
+        data = path.read_bytes()
+        (guest / (module + ".ko")).write_bytes(lzma.decompress(data) if path.suffix == ".xz" else data)
 
 
 def boot(args, folder, name, script, *, wwn=WWN, source="source", readonly="on", moved=False, duplicate=False):

@@ -8,6 +8,26 @@ Unearth is a read-only Rust toolkit for imaging damaged media, recovering delete
 
 [Install this fork](#install-the-unearth-fork) · [Create or resume an image](#image-a-failing-drive-first-recommended) · [Recover ext4 files](#review-unverified-ext4-metadata-candidates) · [Compare with 0.4.1](#what-this-fork-changes-from-unearth-041) · [Verification history](FORK_STATUS.md#verification-on-main)
 
+## Virtual hardware qualification (Stages F to J)
+
+This candidate extends Linux guarded imaging to independently identified local
+OpenZFS pools, checks native sector alignment, and adds repeatable virtual
+USB, storage power-loss and RAIDZ2 regression fixtures. It does not change
+the ext4 recovery policy or Windows imaging paths.
+
+- Native 512-byte and 4 KiB sector alignment is validated before any file is created. For 4Kn media use `--sector-size 4096`.
+- QEMU tests cover USB BOT with hidden identity (refused for guarded resume), UAS detach and reconnect, wrong identity refusal and a 4 TB virtual 4Kn device.
+- Linux guarded ZFS destinations require a healthy pool, independently identified local member disks, a writable dataset and `sync=standard` or `sync=always`. A changed topology or degraded pool stops guarded acquisition. V3 output identity uses pool and dataset GUIDs rather than the transient mount device number.
+
+**Local evidence:** 576 Rust tests passed. The exact TrueNAS 25.10.2 kernel
+and OpenZFS 2.3.4 tools passed an eleven-member RAIDZ2 test with 4 TB virtual
+members, including a guest cut, remount with changed device ID, quota
+exhaustion, one/two offline members, a clean scrub and refusal to import
+with three missing. The source was unchanged. This tests virtual capacity,
+not sustained 4 TB imaging or real power loss.
+
+[Qualification methods and limits](tests/imaging/README.md#stages-f-to-j-virtual-hardware-laboratory) · [Candidate status](FORK_STATUS.md#stages-f-to-j-candidate)
+
 ## What's new on main
 
 **22 December 2026 · [PR #12](https://github.com/ManethonSega/Unearth/pull/12) merged and verified.** Windows users can resume imaging on more storage types and continue older file carving jobs without exporting the same files twice.
@@ -30,7 +50,7 @@ Post-merge results for [`d9560f2`](https://github.com/ManethonSega/Unearth/commi
 
 **Recovery evidence.** The original metadata-only benchmark passes overwrite protection. It still cannot reconstruct `Botein.txt` because both the size and block map were erased. The reference-backed export stays `unverified`. [Full results](FORK_STATUS.md#verification-on-main)
 
-**Earlier [scale and interruption tests](tests/imaging/README.md)** covered a full 1 GB file, sparse end ranges through 8 TB, 119,209 simulated journal records and six QEMU checks. At the 4 TB scale, journal writes totaled 519 MB versus about 124 GB calculated for the old V3 digest list. Full multi-terabyte copying, physical USB adapters, actual power loss and guarded imaging to RAID or ZFS still need hardware testing.
+**Earlier [scale and interruption tests](tests/imaging/README.md)** covered a full 1 GB file, sparse end ranges through 8 TB, 119,209 simulated journal records and six QEMU checks. At the 4 TB scale, journal writes totaled 519 MB versus about 124 GB calculated for the old V3 digest list. Full multi-terabyte copying, physical USB adapters and actual power loss still need physical testing. The candidate adds separate virtual ZFS qualification below.
 
 ### What this fork changes from Unearth 0.4.1
 
@@ -41,7 +61,7 @@ Post-merge results for [`d9560f2`](https://github.com/ManethonSega/Unearth/commi
 | Source protection | An output or report could point back to the input. | Checks aliases among the source, image, maps, reports and summaries before writing. Locks the image, creates private Unix images and protects guarded maps and summaries. |
 | Imaging after a crash | The map recorded progress and bad regions without checking the committed image bytes. | V3 writes an initial checkpoint, binds the source, destination and range, verifies SHA-256 for 64 MiB spans and recopies only the uncommitted tail. A bounded retry log protects partially repaired sectors. |
 | Checkpoint cost | The original map had no per-span hashes. | Sequential copies append chained digests, alternate checksummed headers and compact the map periodically. An intact header can survive a torn update. Earlier V3 snapshots remain readable. |
-| Whole-disk resume | A device path and position could refer to different media after reconnection. | Guarded Linux SCSI and Windows whole-disk jobs check persistent identity, geometry and nine 64 KiB samples. Missing or conflicting evidence stops resume. |
+| Whole-disk resume | A device path and position could refer to different media after reconnection. | Guarded Linux SCSI and Windows whole-disk jobs check persistent identity, geometry and nine 64 KiB samples. Missing or conflicting evidence stops resume. The Linux candidate validates sector alignment and local ZFS destination topology. |
 | Carving and duplicate files | V1 trusted a saved cursor. Generated names could collide with existing files. | Checks the input, options, output directory and saved hashes. Stages exports, avoids overwrites, restores duplicate tracking and resumes at the next signature position. |
 | FAT, exFAT and NTFS | A short read could leave a partial export. | Checks the length of each staged file and syncs it before publication. Reports the actual destination name and skips incomplete copies. |
 | Deleted ext4 names | Directory slack could lose a name even when the journal retained it. | Checks committed JBD2 v3 directory records and matching inode generations. Prefers validated journal names over stale entries and suppresses ambiguous paths. |
@@ -503,9 +523,18 @@ Samples cannot detect every change. Repeated sampling adds seeks, which can
 stress failing media. Use a fresh acquisition if identity is uncertain.
 
 Use trusted directories and keep image, map and any new summary on independent
-storage away from the source. The check covers the primary backing disk.
-Do not use external filesystem journals, pooled or layered storage here.
-Physical adapters, RAID/ZFS and real power cuts are unqualified. The flag is
+storage away from the source. For local ZFS the guard queries the actual
+mounted dataset and every pool member (data, log, special, dedup, cache and
+spare classes). It refuses unproven, degraded or layered members, unsafe
+sync settings, read-only datasets and a topology that changes during the
+operation. A source disk must have strong NAA identity, including through its
+USB bridge. No pool changes or administrative storage writes are issued by
+Unearth. Use the same image, map and aligned range on resume.
+
+Do not use an external filesystem journal or unqualified RAID, device-mapper
+or remote destinations for guarded Linux acquisition. The ZFS check assumes
+a trusted administrator and no concurrent reconfiguration. Physical adapter
+behavior and real power loss still need physical qualification. The flag is
 CLI-only. See [test methods and limits](tests/imaging/README.md).
 
 A failing drive often returns data on a later attempt. `--retry-bad <N>` makes
