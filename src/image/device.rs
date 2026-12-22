@@ -1,7 +1,7 @@
 //! Opt-in Linux whole-disk resume. The default raw-device path never
 //! interprets a path, USB port, or capacity alone as persistent identity.
 use super::*;
-use crate::hash::{digest, to_hex, Sha256};
+use crate::hash::{digest, to_hex};
 use rustix::fs::{major, minor};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::Path;
@@ -122,28 +122,7 @@ fn hardware(disk: &Path, size: u64) -> Result<(String, u64)> {
 // Read only discriminating samples. Never replace an unreadable fingerprint
 // with zeros or assume the disk matches merely because it has the same size.
 fn samples(file: &File, size: u64) -> Result<String> {
-    const N: u64 = 64 * 1024;
-    let mut buf = vec![0; N as usize];
-    let mut h = Sha256::new();
-    let mut informative = std::collections::BTreeSet::new();
-    for i in 0..=8 {
-        let offset = if i == 8 {
-            size - N
-        } else {
-            ((size - N) / 8 * i) / N * N
-        };
-        file.read_exact_at(&mut buf, offset)
-            .context("unreadable disk fingerprint")?;
-        if buf.iter().any(|&v| v != buf[0]) {
-            informative.insert(digest(&buf));
-        }
-        h.update(&offset.to_le_bytes());
-        h.update(&buf);
-    }
-    if informative.len() < 2 {
-        bail!("insufficient distinct media fingerprints");
-    }
-    Ok(to_hex(&h.finalize()))
+    media_samples(size, |offset, buf| Ok(file.read_exact_at(buf, offset)?))
 }
 
 /// Verify identity and topology before creating output or accepting a map.

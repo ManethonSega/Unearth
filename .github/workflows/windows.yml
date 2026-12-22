@@ -51,3 +51,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           cargo +1.89.0-x86_64-pc-windows-msvc test --locked --lib image::
+  storage:
+    name: Windows virtual disks and loopback SMB
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --bin unearth
+      - name: Verify storage and guarded disk resume
+        shell: pwsh
+        run: ./tests/imaging/windows-storage.ps1

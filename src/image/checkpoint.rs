@@ -29,7 +29,7 @@ pub(super) struct V3 {
 
 // File identity must survive legitimate writes. The source continues to use
 // the stronger v2 stamp including size and modification/change timestamps.
-pub(super) fn output_identity(file: &File) -> Result<String> {
+pub(super) fn output_identity(_cp: &Checkpoint<'_>, file: &File) -> Result<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -44,7 +44,7 @@ pub(super) fn output_identity(file: &File) -> Result<String> {
     }
     #[cfg(windows)]
     {
-        windows::identity(file)
+        windows::identity_at(file, _cp.windows_paths.map(|p| p.1))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -112,8 +112,14 @@ fn source_identity(cp: &Checkpoint<'_>) -> Result<String> {
         let file = cp
             .windows_source
             .as_ref()
-            .context("Windows v3 requires local NTFS files")?;
-        Ok(format!("{}:{stamp}", windows::identity(file)?))
+            .context("missing Windows v3 source")?;
+        if cp.guard.is_some() {
+            return Ok(stamp.to_owned());
+        }
+        Ok(format!(
+            "{}:{stamp}",
+            windows::identity_at(file, cp.windows_paths.and_then(|p| p.0))?
+        ))
     }
     #[cfg(not(windows))]
     Ok(stamp.to_owned())
@@ -128,11 +134,68 @@ fn verify_map_owner(cp: &Checkpoint<'_>) -> Result<()> {
     Ok(())
 }
 
+// FAT timestamps can collide and Windows last-write times can be restored.
+// Both formats must match every committed readable byte. V2 has no hashes
+// covering unreadable sectors or redo journal. Check its zero fills and
+// uncopied tail before trusting sparse writes to leave them untouched.
+#[cfg(windows)]
+pub(super) fn verify_source_bytes(
+    cp: &Checkpoint<'_>,
+    mut out: &File,
+    pos: u64,
+    bad: &[(u64, u64)],
+    pending: Option<&[Pending]>,
+) -> Result<()> {
+    let mut source = cp
+        .windows_source
+        .as_ref()
+        .context("missing protected source")?;
+    let mut expected = vec![0; IMAGE_CHUNK];
+    let mut actual = vec![0; IMAGE_CHUNK];
+    let mut cursor = cp.start;
+    for &(stop, bad_len) in bad.iter().chain(std::iter::once(&(pos, cp.end - pos))) {
+        if cursor < stop {
+            source.seek(SeekFrom::Start(cursor))?;
+            out.seek(SeekFrom::Start(cursor - cp.start))?;
+        }
+        while cursor < stop {
+            let n = (stop - cursor).min(IMAGE_CHUNK as u64) as usize;
+            source.read_exact(&mut expected[..n])?;
+            out.read_exact(&mut actual[..n])?;
+            if actual[..n] != expected[..n] {
+                bail!("Windows source differs from the committed image");
+            }
+            cursor += n as u64;
+        }
+        if pending.is_none() && bad_len > 0 {
+            out.seek(SeekFrom::Start(stop - cp.start))?;
+            let mut remaining = bad_len;
+            while remaining > 0 {
+                let n = remaining.min(IMAGE_CHUNK as u64) as usize;
+                out.read_exact(&mut actual[..n])?;
+                if actual[..n].iter().any(|&byte| byte != 0) {
+                    bail!("saved v2 image has unexpected data in an unreadable or uncopied range");
+                }
+                remaining -= n as u64;
+            }
+        }
+        cursor = stop + bad_len;
+    }
+    for redo in pending.unwrap_or_default() {
+        source.seek(SeekFrom::Start(redo.offset))?;
+        source.read_exact(&mut actual[..redo.bytes.len()])?;
+        if actual[..redo.bytes.len()] != redo.bytes {
+            bail!("Windows source differs from pending retry data");
+        }
+    }
+    Ok(())
+}
+
 impl V3 {
     pub fn new(cp: &Checkpoint<'_>, out: &File) -> Result<Self> {
         Ok(Self {
             source: source_identity(cp)?,
-            output: output_identity(out)?,
+            output: output_identity(cp, out)?,
             start: cp.start,
             end: cp.end,
             pos: cp.start,
@@ -284,7 +347,7 @@ impl V3 {
     pub fn verify(&self, cp: &Checkpoint<'_>, out: &File) -> Result<()> {
         let len = out.metadata()?.len();
         if self.source != source_identity(cp)?
-            || self.output != output_identity(out)?
+            || self.output != output_identity(cp, out)?
             || len < self.pos - self.start
             || len > self.end - self.start
         {
@@ -311,47 +374,10 @@ impl V3 {
         }
         #[cfg(windows)]
         {
-            self.verify_source_bytes(cp, out)?;
+            verify_source_bytes(cp, out, self.pos, &self.bad, Some(&self.pending))?;
             verify_map_owner(cp)?;
         }
         cp.check_commit(out)?;
-        Ok(())
-    }
-
-    // NTFS last-write time can be restored. Compare the committed readable
-    // ranges with the protected source and check every outstanding redo byte.
-    #[cfg(windows)]
-    fn verify_source_bytes(&self, cp: &Checkpoint<'_>, mut out: &File) -> Result<()> {
-        let mut source = cp
-            .windows_source
-            .as_ref()
-            .context("missing protected source")?;
-        let mut expected = vec![0; IMAGE_CHUNK];
-        let mut actual = vec![0; IMAGE_CHUNK];
-        let mut cursor = self.start;
-        for &(stop, bad_len) in self.bad.iter().chain(std::iter::once(&(self.pos, 0))) {
-            if cursor < stop {
-                source.seek(SeekFrom::Start(cursor))?;
-                out.seek(SeekFrom::Start(cursor - self.start))?;
-            }
-            while cursor < stop {
-                let n = (stop - cursor).min(IMAGE_CHUNK as u64) as usize;
-                source.read_exact(&mut expected[..n])?;
-                out.read_exact(&mut actual[..n])?;
-                if actual[..n] != expected[..n] {
-                    bail!("Windows source differs from the committed image");
-                }
-                cursor += n as u64;
-            }
-            cursor = stop + bad_len;
-        }
-        for redo in &self.pending {
-            source.seek(SeekFrom::Start(redo.offset))?;
-            source.read_exact(&mut actual[..redo.bytes.len()])?;
-            if actual[..redo.bytes.len()] != redo.bytes {
-                bail!("Windows source differs from pending retry data");
-            }
-        }
         Ok(())
     }
 
@@ -376,7 +402,7 @@ impl V3 {
 
     fn persist(&mut self, cp: &Checkpoint<'_>, out: &File) -> Result<()> {
         cp.check(out)?;
-        if self.output != output_identity(out)? {
+        if self.output != output_identity(cp, out)? {
             bail!("image destination identity changed");
         }
         out.sync_all()?;
@@ -393,7 +419,7 @@ impl V3 {
             let journal = journal::Journal::create(path, &text, cp.guard)?;
             #[cfg(windows)]
             cp.windows_map
-                .replace(Some(windows::identity(&journal.file)?));
+                .replace(Some(windows::identity_at(&journal.file, Some(path))?));
             self.journal = Some(journal);
             Ok(())
         } else if cp.guard.is_some() || cfg!(windows) {
@@ -405,7 +431,8 @@ impl V3 {
             tmp.write_all(text.as_bytes())?;
             let _file = journal::publish(tmp, path, cp.guard)?;
             #[cfg(windows)]
-            cp.windows_map.replace(Some(windows::identity(&_file)?));
+            cp.windows_map
+                .replace(Some(windows::identity_at(&_file, Some(path))?));
             Ok(())
         } else {
             replace_checkpoint(path, text.as_bytes())
@@ -666,6 +693,8 @@ mod tests {
             windows_source: Some(source.file().try_clone().unwrap()),
             #[cfg(windows)]
             windows_map: Default::default(),
+            #[cfg(windows)]
+            windows_paths: None,
             guard: None,
             map: Some(&map),
             source: Some(source.file()),
@@ -861,6 +890,50 @@ mod tests {
         assert_eq!(fs::read_to_string(&map).unwrap(), good);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn v2_rejects_same_stamp_changes_to_data_holes_and_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("source");
+        let output = tmp.path().join("image");
+        let map = tmp.path().join("map");
+        fs::write(&input, [1; 8192]).unwrap();
+        let source = Source::open(&input).unwrap();
+        let stamp = file_stamp(source.file()).unwrap();
+        let opts = ImageOptions {
+            output: output.clone(),
+            map: Some(map.clone()),
+            start: 4096,
+            resume: true,
+            ..Default::default()
+        };
+        let mut good = [0; 4096];
+        good[..1024].fill(1);
+        good[1536..2048].fill(1);
+        for offset in [0, 1024, 3072] {
+            fs::write(&output, good).unwrap();
+            let original = File::open(&output).unwrap();
+            let modified = original.metadata().unwrap().modified().unwrap();
+            let id = file_stamp(&original).unwrap();
+            let saved = format!("{MAP_HEADER}\nsource {stamp}\noutput {id}\nstart 4096\nend 8192\npos 6144\nbad 5120 512\n");
+            fs::write(&map, &saved).unwrap();
+            let mut changed = good;
+            changed[offset] = 9;
+            fs::write(&output, changed).unwrap();
+            File::options()
+                .write(true)
+                .open(&output)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            assert_eq!(file_stamp(&original).unwrap(), id);
+            drop(original);
+            assert!(image(&source, &opts, &NoProgress).is_err());
+            assert_eq!(fs::read(&output).unwrap(), changed);
+            assert_eq!(fs::read_to_string(&map).unwrap(), saved);
+        }
+    }
+
     #[test]
     fn v2_unchanged_resume_and_stale_v2_rejection() {
         let tmp = tempfile::tempdir().unwrap();
@@ -876,6 +949,8 @@ mod tests {
             windows_source: Some(source.file().try_clone().unwrap()),
             #[cfg(windows)]
             windows_map: Default::default(),
+            #[cfg(windows)]
+            windows_paths: None,
             guard: None,
             map: Some(&map),
             source: Some(source.file()),

@@ -56,16 +56,20 @@ from Xel USB Importer.
 
 ### Stage E Windows imaging
 
-Windows v3 supports ordinary files on fixed local NTFS storage. Volume and
-file identity, source sharing, committed content verification, an exclusive
-map claim and write-through replacement protect checkpoint transitions.
-Stage E retains v2 compatibility and does not enable Windows physical drive
-resume. See [usage](README.md#image-a-failing-drive-first-recommended) and
+Windows v3 uses volume and handle identity, source sharing, verified
+committed content, a separate map claim and write-through replacement.
+The portable implementation accepts removable and network storage and
+checks full ReFS file IDs. Guarded whole-disk imaging requires a unique,
+already read-only non-system disk. The CLI checks geometry and fingerprints.
+See [usage](README.md#image-a-failing-drive-first-recommended) and
 [Windows verification](tests/imaging/README.md#native-windows).
-Native testing also exposed a scan checkpoint collision when two files had
-the same length and timestamps. Windows scan keys now include the canonical
-path, volume serial and file ID. Earlier Windows scan keys require a fresh
-scan. MCP test requests now JSON-encode Windows paths.
+
+Windows V1 and older V2 carving checkpoints migrate on `--resume` after export
+validation and a read-only replay of saved progress. The upgraded scan key
+binds the canonical path, volume serial and file ID. V2 imaging maps retain
+their existing format and stamp validation. Windows also checks actual
+committed bytes, zero fills and the unwritten tail to catch timestamp
+collisions on FAT32 and exFAT. MCP test requests JSON-encode Windows paths.
 The historical PR #8 results below predate these changes.
 
 ## PR #8 crash resume and Unicode
@@ -196,7 +200,7 @@ These results record [PR #4](https://github.com/ManethonSega/Unearth/pull/4) on 
 
 - An ext4 journal name depends on surviving, valid metadata for the file and a reachable directory. Verify exported content against a known original hash or another independent reference when available. An explicit inspection export can contain overwritten bytes.
 - Automatic resume requires an unchanged, identifiable regular-file source and a supported checkpoint. v2 maps retain strict output-stamp validation. Legacy checkpoints and ordinary raw-device reads require a fresh run. Only guarded Linux imaging started with an explicit map supports device resume.
-- Qualification covered generated images, public benchmarks and virtual disks. Hardware testing is still needed for physical USB adapters, actual power loss and full multi-terabyte copying. Guarded Linux device resume requires simple separate local storage. RAID and ZFS destinations remain unqualified. Windows physical drive resume remains unsupported.
+- Qualification covered generated images, public benchmarks and virtual disks. Hardware testing is still needed for physical USB adapters, actual power loss and full multi-terabyte copying. Guarded Linux device resume requires simple separate local storage. RAID and ZFS destinations remain unqualified. The Windows disk tests use virtual media.
 
 
 ## Metadata-only overwrite handling

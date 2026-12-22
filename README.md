@@ -17,8 +17,8 @@ Unearth is a read-only Rust toolkit for imaging damaged media, recovering delete
 | Crash recovery | [V3 imaging](#image-a-failing-drive-first-recommended) saves an initial checkpoint before copying. After an interruption, `--resume` checks the source, destination, range and SHA-256 hashes of committed 64 MiB spans. It clears and recopies only the uncommitted tail. A retry log protects partially written repairs to bad sectors. |
 | Checkpoint performance | Sequential copies append digest records, alternate between two checksummed headers and periodically compact the map. A torn header can fall back to the previous valid commit. Corrupt committed records stop resume. Older v3 snapshots remain readable. V2 maps retain their original stamp checks. |
 | Linux whole disks | Add `--guarded-device --map FILE` from the first run for an eligible unmounted, kernel read-only SCSI disk. Unearth checks exclusive access, hardware identity, geometry, nine content samples and separate destination storage. A matching disk can resume after its device name changes. Missing, duplicate or conflicting evidence stops the operation. |
-| Windows files | Local fixed NTFS volumes support v3. Unearth checks volume and file IDs, creation times, committed source bytes and pending retry data. It blocks conflicting writers, reserves the map and uses write-through replacement. Use a new map for a fresh job. Windows device resume remains unsupported. |
-| Windows scan compatibility | Scan checkpoints now distinguish files with identical sizes and timestamps using path, volume and file ID. **Start a fresh carving scan** for older Windows scan checkpoints. Existing v2 imaging maps remain usable under their original checks. |
+| Windows imaging | V3 now checks storage capabilities across fixed, removable and network volumes, including NTFS, ReFS, FAT32, exFAT and SMB. ReFS uses 128-bit file IDs. For an already read-only whole disk, use [guarded imaging](#image-a-failing-drive-first-recommended). |
+| Windows scan compatibility | Use the original carving command with `--resume`. Unearth checks V1 and older V2 scan records and exported files against a read-only replay, upgrades the checkpoint and continues without duplicating exports. V2 imaging maps keep their original checks. |
 | Source and export protection | Imaging checks output and sidecar aliases and locks the image. New Unix images are private. Guarded Linux jobs protect the map and refuse to replace a summary. FAT, exFAT and NTFS discard incomplete exports after a short read. |
 | Deleted ext4 names | A valid, committed journal transaction can restore a wiped filename when the directory and inode evidence agree. Ambiguous names and currently allocated data extents are skipped. |
 | Overwritten ext4 data | [Free-block candidates](#review-unverified-ext4-metadata-candidates) are report-only by default. `--export-unverified-ext4` saves their current bytes for inspection. They remain `unverified` with `recovered: false`. Fully unwritten extents can still export as logical zeros. |
@@ -392,7 +392,7 @@ so the partial image is obvious). Zero runs are skipped, so an image of a
 mostly-empty drive stays small on a filesystem that supports sparse files.
 
 Use `--map` to record durable progress and unreadable regions. New imaging
-maps use v3 on supported local Windows NTFS volumes and Unix filesystems
+maps use v3 on supported Windows volumes and Unix filesystems
 that provide stable file identities including creation time. File resume requires the original, unchanged regular-file source,
 the same output file and the same byte range. The initial checkpoint is saved
 before copying, followed by checkpoints every 64 MiB and on cancellation or
@@ -424,7 +424,7 @@ unearth image card.img copy.img --map copy.map --resume
 ```
 
 **Windows v3** uses the same commands in PowerShell. Use ordinary image
-files, single links and a new map name on local fixed NTFS storage. For example,
+files, single links and a new map name on a volume with stable file IDs and Windows sharing semantics. For example,
 after verifying the paths, run the first command once. Use the second only
 after an interruption.
 
@@ -435,17 +435,40 @@ unearth image D:\card.img E:\copy.img --map E:\copy.map --resume
 
 Unearth checks the volume serial, file ID and creation time, denies competing
 writers during the copy, and temporarily reserves a sibling file ending in
-`.unearth-lock`. A fresh NTFS v3 run refuses an existing map. During resume,
+`.unearth-lock`. A fresh Windows v3 run refuses an existing map. During resume,
 it checks committed image hashes and compares the readable committed bytes
 and pending retry data with the source. This adds read time proportional to
 progress. Keep the entire source unchanged, including the uncopied tail.
 Use trusted directories. An alternate data stream is unsuitable as an image
 or map. Do not remove active lock files.
 
-Existing Windows v2 maps keep their strict stamp checks. Fresh jobs on
-recognized unsupported storage (for example ReFS, removable or network
-volumes) retain v2. A failed identity check cannot downgrade a v3 resume.
-Windows physical drive resume and physical power loss remain unqualified.
+Windows V2 maps retain their original format and stamp checks. Because
+FAT32 and exFAT writes can share a timestamp, Unearth also compares readable
+committed bytes with the source and checks that unreadable regions and the
+uncopied tail still contain zeros before resuming. V3 checks each
+volume separately. The source, image and map can be on different volumes.
+For SMB, use a trusted server that preserves file IDs and enforces sharing,
+locking, flushes and same-directory replacement. Keep the same share across
+resumes. Choose exFAT, NTFS or ReFS for output larger than FAT32 allows.
+
+**Windows whole disks.** In an elevated PowerShell session, check `Get-Disk`
+and verify the disk number, identity, size and read-only state independently.
+Replace `N` below with the verified number. Use a separate destination disk.
+Unearth never changes the disk's read-only setting. It refuses writable,
+system, boot, offline or ambiguous devices. The first command requires new
+output and map names. Use the second to resume the same range.
+
+```powershell
+Get-Disk | Format-Table Number,FriendlyName,SerialNumber,Size,IsReadOnly,LogicalSectorSize
+unearth image '\\.\PhysicalDriveN' E:\disk.img --map E:\disk.map --guarded-device --sector-size 4096
+unearth image '\\.\PhysicalDriveN' E:\disk.img --map E:\disk.map --guarded-device --sector-size 4096 --resume
+```
+
+Use a multiple of the logical sector size for reads and range boundaries.
+Windows PowerShell and the Windows Storage module supply disk identity
+and geometry. Unearth samples nine 64 KiB windows through the open disk handle
+and checks committed readable bytes on resume. A virtual disk test cannot
+establish hardware power-loss durability or the behavior of every USB bridge.
 See [native Windows checks](tests/imaging/README.md#native-windows).
 
 **Experimental Linux device resume** requires an explicit choice on both
@@ -877,11 +900,20 @@ files — less noise and a faster scan. It reads the filesystem's allocation map
 (FAT, exFAT, ext2/3/4, NTFS, HFS+); when no map is available it carves the whole
 source and says so. It cannot be combined with `--resume`.
 
-On Windows, older scan checkpoints created without volume and file IDs
-require a fresh scan. This change affects carving only. Existing v2 imaging
-maps keep their original format.
+On Windows, `--resume` accepts V1 and legacy V2 carving checkpoints.
+V1 has no source key or checksum. Unearth reconstructs the original records
+and filenames from the input, including a stop inside a chunk caused by
+`--max-files`. Raise or remove the old file limit to continue. Legacy V2
+used only size and timestamps for source identity. The first resume reads the
+saved portion again without exporting files. Unearth compares offsets,
+types, lengths, SHA-256 digests, duplicate tracking and the next scan position
+with saved state. It checks the existing exports, then replaces the checkpoint
+with one tied to the current file ID, volume and path. A mismatch or cancelled
+replay leaves the legacy checkpoint in place. Subsequent resumes use the
+new key. Keep the original input unchanged. The old records can establish
+equivalent recovery results only for the scanned portion.
 
-To resume carving, use a v2 checkpoint with an unchanged regular-file source,
+To resume carving, use an unchanged regular-file source,
 the same output directory and scan options, and intact previously exported
 files. Unearth validates the checkpoint and exports before skipping bytes.
 

@@ -22,6 +22,7 @@ const CHECKPOINT_INTERVAL: u64 = 256 * 1024 * 1024; // 256 MiB
 const COPY_CHUNK: usize = 4 * 1024 * 1024; // 4 MiB
 
 /// Tunable knobs for a carving run.
+#[derive(Clone)]
 pub struct CarveOptions {
     /// Directory recovered files are written into (created if missing).
     pub output_dir: PathBuf,
@@ -121,6 +122,19 @@ pub fn carve_seeded(
     progress: &dyn ProgressSink,
     seed: HashSet<[u8; 32]>,
 ) -> Result<CarveStats> {
+    Ok(scan_until(source, active, opts, progress, seed, None)?.stats)
+}
+
+// Replay stops at the next magic position, not at the end of the last file.
+// Preserve the full input range for validators and signatures spanning the cut.
+fn scan_until(
+    source: &Source,
+    active: &[&'static Signature],
+    opts: &CarveOptions,
+    progress: &dyn ProgressSink,
+    seed: HashSet<[u8; 32]>,
+    replay_stop: Option<u64>,
+) -> Result<LoadedCheckpoint> {
     if !opts.dry_run {
         fs::create_dir_all(&opts.output_dir)
             .with_context(|| format!("creating output dir {}", opts.output_dir.display()))?;
@@ -134,6 +148,13 @@ pub fn carve_seeded(
 
     let scan_end = opts.end.unwrap_or(source.size).min(source.size);
     let base_start = opts.start.min(scan_end);
+    let stop = replay_stop.unwrap_or(scan_end);
+    #[cfg(windows)]
+    let _source_guard = if opts.resume {
+        Some(source.lock_scan_input()?)
+    } else {
+        None
+    };
 
     let mut stats = CarveStats::default();
     let mut buf = vec![0u8; SCAN_CHUNK + overlap];
@@ -153,7 +174,41 @@ pub fn carve_seeded(
         let checkpoint = checkpoint
             .as_ref()
             .context("resume requires a scan checkpoint")?;
-        let saved = checkpoint.load(base_start, scan_end, &opts.output_dir)?;
+        let text = fs::read_to_string(checkpoint.path)
+            .with_context(|| format!("reading scan checkpoint {}", checkpoint.path.display()))?;
+        let replay = |stop, limit| {
+            let mut preview = opts.clone();
+            preview.resume = false;
+            preview.dry_run = true;
+            preview.checkpoint = None;
+            preview.max_files = limit;
+            scan_until(source, active, &preview, progress, seen.clone(), Some(stop))
+        };
+        let (saved, migrate) = if cfg!(windows) && text.starts_with(V1_HEADER) {
+            (
+                rebuild_v1(&text, base_start, scan_end, opts.dedup, replay)?,
+                true,
+            )
+        } else {
+            let (saved, legacy) = checkpoint.load(&text, base_start, scan_end)?;
+            if legacy {
+                saved.verify_replay(&replay(saved.pos, None)?, opts.dedup)?;
+            }
+            (saved, legacy)
+        };
+        saved.verify_exports(&opts.output_dir)?;
+        if migrate {
+            if progress.cancelled() {
+                anyhow::bail!("scan checkpoint migration cancelled");
+            }
+            checkpoint.save(
+                saved.pos,
+                saved.skip_until,
+                &saved.stats,
+                &saved.seen,
+                opts.dedup,
+            )?;
+        }
         scan_start = saved.pos;
         skip_until = saved.skip_until;
         seen.extend(saved.seen);
@@ -165,7 +220,7 @@ pub fn carve_seeded(
     progress.begin(scan_end - base_start);
     progress.update(abs - base_start);
 
-    while abs < scan_end {
+    while abs < stop {
         if progress.cancelled() {
             break; // stop early; `stats` holds what was recovered so far
         }
@@ -183,6 +238,7 @@ pub fn carve_seeded(
             n // final chunk: scan everything we have
         };
 
+        let scan_limit = scan_limit.min((stop - abs).min(usize::MAX as u64) as usize);
         let mut i = 0usize;
         while i < scan_limit {
             let magic_abs = abs + i as u64;
@@ -231,14 +287,21 @@ pub fn carve_seeded(
                                 }
                                 if let Some(max) = opts.max_files {
                                     if stats.files_recovered >= max {
-                                        progress.finish(stats.bytes_scanned);
+                                        if replay_stop.is_none() {
+                                            progress.finish(stats.bytes_scanned);
+                                        }
                                         if let Some(checkpoint) = &checkpoint {
                                             let next = magic_abs.saturating_add(1);
                                             checkpoint.save(
                                                 next, skip_until, &stats, &seen, opts.dedup,
                                             )?;
                                         }
-                                        return Ok(stats);
+                                        return Ok(LoadedCheckpoint {
+                                            pos: magic_abs.saturating_add(1),
+                                            skip_until,
+                                            seen,
+                                            stats,
+                                        });
                                     }
                                 }
                             }
@@ -264,13 +327,20 @@ pub fn carve_seeded(
         }
     }
 
-    progress.finish(stats.bytes_scanned);
+    if replay_stop.is_none() {
+        progress.finish(stats.bytes_scanned);
+    }
     // Persist a final checkpoint (covers completion and cancellation). On a
     // completed scan `pos == scan_end`, so a later resume is a no-op.
     if let Some(checkpoint) = &checkpoint {
         checkpoint.save(abs, skip_until, &stats, &seen, opts.dedup)?;
     }
-    Ok(stats)
+    Ok(LoadedCheckpoint {
+        pos: abs,
+        skip_until,
+        seen,
+        stats,
+    })
 }
 
 /// State restored from a scan checkpoint.
@@ -281,6 +351,136 @@ struct LoadedCheckpoint {
     stats: CarveStats,
 }
 
+impl LoadedCheckpoint {
+    fn verify_exports(&self, output: &std::path::Path) -> Result<()> {
+        let output = fs::canonicalize(output)?;
+        for file in &self.stats.files {
+            let path = fs::canonicalize(output.join(&file.name))?;
+            if !path.starts_with(&output) || !file_matches(&path, file.size, file.sha256)? {
+                anyhow::bail!("saved scan output no longer matches the checkpoint");
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_replay(&self, replay: &Self, dedup: bool) -> Result<()> {
+        let saved = &self.stats;
+        let actual = &replay.stats;
+        if self.pos != replay.pos
+            || self.skip_until != replay.skip_until
+            || saved.bytes_recovered != actual.bytes_recovered
+            || saved.files_recovered != actual.files_recovered
+            || saved.rejected != actual.rejected
+            || saved.duplicates != actual.duplicates
+            || (dedup && self.seen != replay.seen)
+            || saved.files.iter().zip(&actual.files).any(|(a, b)| {
+                (a.ext, a.offset, a.size, a.sha256) != (b.ext, b.offset, b.size, b.sha256)
+            })
+        {
+            anyhow::bail!("legacy checkpoint differs from read-only source replay");
+        }
+        Ok(())
+    }
+}
+
+// V1 had neither a source stamp nor a checksum. Only use its cursor and
+// count to bound a replay. Reconstruct every record, including filenames,
+// from the selected input before opening any export named by the checkpoint.
+const V1_HEADER: &str = "# unearth scan checkpoint v1\n";
+
+fn rebuild_v1(
+    text: &str,
+    start: u64,
+    end: u64,
+    dedup: bool,
+    replay: impl Fn(u64, Option<u64>) -> Result<LoadedCheckpoint>,
+) -> Result<LoadedCheckpoint> {
+    let mut fields = text
+        .strip_prefix(V1_HEADER)
+        .context("missing v1 header")?
+        .lines();
+    let mut field = |key| -> Result<u64> {
+        Ok(fields
+            .next()
+            .and_then(|line| line.strip_prefix(key))
+            .context("incomplete v1 scan checkpoint")?
+            .parse()?)
+    };
+    let pos = field("pos ")?;
+    if !(start..=end).contains(&pos) || field("end ")? != end {
+        anyhow::bail!("v1 scan range differs from the selected input");
+    }
+    field("skip_until ")?;
+    let count = field("files ")?;
+    let mut state = replay(pos, None)?;
+    if state.pos != pos {
+        anyhow::bail!("incomplete v1 replay");
+    }
+    // Old --max-files jobs wrote the chunk start even after exporting a
+    // file inside it. Reproduce the stop and retain the precise next offset.
+    if state.stats.files_recovered < count {
+        let bound = pos.saturating_add(SCAN_CHUNK as u64).min(end);
+        state = replay(bound, Some(count))?;
+        if state.pos <= pos || state.pos > bound {
+            anyhow::bail!("invalid v1 stop");
+        }
+    }
+    let mut expected = format!("{V1_HEADER}pos {pos}\nend {end}\n");
+    append_scan_state(
+        &mut expected,
+        state.skip_until,
+        &state.stats,
+        &state.seen,
+        dedup,
+    );
+    // Only the hash set's iteration order can differ between processes.
+    fn ordered(input: &str) -> Vec<&str> {
+        let mut lines: Vec<_> = input.split_inclusive('\n').collect();
+        let hashes = lines
+            .iter()
+            .skip(8)
+            .take_while(|line| line.starts_with("seen "))
+            .count();
+        if hashes > 1 {
+            lines[8..8 + hashes].sort_unstable();
+        }
+        lines
+    }
+    if ordered(text) != ordered(&expected) {
+        anyhow::bail!("v1 checkpoint differs from read-only source replay");
+    }
+    Ok(state)
+}
+
+fn append_scan_state(
+    s: &mut String,
+    skip_until: u64,
+    stats: &CarveStats,
+    seen: &HashSet<[u8; 32]>,
+    dedup: bool,
+) {
+    s.push_str(&format!("skip_until {skip_until}\n"));
+    s.push_str(&format!("files {}\n", stats.files_recovered));
+    s.push_str(&format!("bytes {}\n", stats.bytes_recovered));
+    s.push_str(&format!("rejected {}\n", stats.rejected));
+    s.push_str(&format!("duplicates {}\n", stats.duplicates));
+    if dedup {
+        for h in seen {
+            s.push_str(&format!("seen {}\n", crate::hash::to_hex(h)));
+        }
+    }
+    for f in &stats.files {
+        s.push_str(&format!(
+            "file {} {} {} {} {}\n",
+            f.ext,
+            f.offset,
+            f.size,
+            crate::hash::to_hex(&f.sha256),
+            f.name
+        ));
+    }
+}
+
 const CHECKPOINT_HEADER: &str = "# unearth scan checkpoint v2";
 
 struct ScanCheckpoint<'a> {
@@ -288,6 +488,7 @@ struct ScanCheckpoint<'a> {
     path: &'a std::path::Path,
     source_stamp: String,
     key: String,
+    legacy_key: Option<String>,
 }
 
 impl<'a> ScanCheckpoint<'a> {
@@ -307,22 +508,30 @@ impl<'a> ScanCheckpoint<'a> {
         source.check_output_path(path)?;
         let source_stamp = source.scan_stamp()?;
         let output = fs::canonicalize(&opts.output_dir)?;
-        let key = format!(
-            "{source_stamp} {output:?} {start} {end} {} {:?} {} {} {} {} {} {active:?}",
-            opts.min_size,
-            opts.max_size,
-            opts.allow_nested,
-            opts.validate,
-            opts.dedup,
-            opts.organize,
-            opts.align
-        );
-        let key = crate::hash::to_hex(&crate::hash::digest(key.as_bytes()));
+        let key_for = |source_stamp: &str| {
+            let key = format!(
+                "{source_stamp} {output:?} {start} {end} {} {:?} {} {} {} {} {} {active:?}",
+                opts.min_size,
+                opts.max_size,
+                opts.allow_nested,
+                opts.validate,
+                opts.dedup,
+                opts.organize,
+                opts.align
+            );
+            crate::hash::to_hex(&crate::hash::digest(key.as_bytes()))
+        };
+        let key = key_for(&source_stamp);
+        #[cfg(windows)]
+        let legacy_key = Some(key_for(&crate::source::file_stamp(source.file())?));
+        #[cfg(not(windows))]
+        let legacy_key = None;
         Ok(Some(Self {
             source,
             path,
             source_stamp,
             key,
+            legacy_key,
         }))
     }
 
@@ -338,35 +547,13 @@ impl<'a> ScanCheckpoint<'a> {
             anyhow::bail!("source changed during scan");
         }
         let mut s = format!("{CHECKPOINT_HEADER}\nkey {}\npos {pos}\n", self.key);
-        s.push_str(&format!("skip_until {skip_until}\n"));
-        s.push_str(&format!("files {}\n", stats.files_recovered));
-        s.push_str(&format!("bytes {}\n", stats.bytes_recovered));
-        s.push_str(&format!("rejected {}\n", stats.rejected));
-        s.push_str(&format!("duplicates {}\n", stats.duplicates));
-        if dedup {
-            for h in seen {
-                s.push_str(&format!("seen {}\n", crate::hash::to_hex(h)));
-            }
-        }
-        for f in &stats.files {
-            s.push_str(&format!(
-                "file {} {} {} {} {}\n",
-                f.ext,
-                f.offset,
-                f.size,
-                crate::hash::to_hex(&f.sha256),
-                f.name
-            ));
-        }
-
+        append_scan_state(&mut s, skip_until, stats, seen, dedup);
         let checksum = crate::hash::to_hex(&crate::hash::digest(s.as_bytes()));
         s.push_str(&format!("checksum {checksum}\n"));
         self.source.write_sidecar(self.path, s.as_bytes())
     }
 
-    fn load(&self, start: u64, end: u64, output: &std::path::Path) -> Result<LoadedCheckpoint> {
-        let text = fs::read_to_string(self.path)
-            .with_context(|| format!("reading scan checkpoint {}", self.path.display()))?;
+    fn load(&self, text: &str, start: u64, end: u64) -> Result<(LoadedCheckpoint, bool)> {
         let (body, checksum) = text
             .rsplit_once("checksum ")
             .context("incomplete scan checkpoint")?;
@@ -375,9 +562,15 @@ impl<'a> ScanCheckpoint<'a> {
             anyhow::bail!("scan checkpoint checksum mismatch");
         }
         let mut lines = body.lines();
-        if lines.next() != Some(CHECKPOINT_HEADER)
-            || lines.next().and_then(|line| line.strip_prefix("key ")) != Some(self.key.as_str())
-        {
+        if lines.next() != Some(CHECKPOINT_HEADER) {
+            anyhow::bail!("unsupported scan checkpoint version");
+        }
+        let key = lines
+            .next()
+            .and_then(|line| line.strip_prefix("key "))
+            .context("missing scan key")?;
+        let legacy = key != self.key;
+        if legacy && self.legacy_key.as_deref() != Some(key) {
             anyhow::bail!("scan checkpoint does not match the source, output directory or options");
         }
         let saved = read_checkpoint(lines)?;
@@ -387,14 +580,7 @@ impl<'a> ScanCheckpoint<'a> {
         {
             anyhow::bail!("invalid scan checkpoint progress");
         }
-        let output = fs::canonicalize(output)?;
-        for file in &saved.stats.files {
-            let path = fs::canonicalize(output.join(&file.name))?;
-            if !path.starts_with(&output) || !file_matches(&path, file.size, file.sha256)? {
-                anyhow::bail!("saved scan output no longer matches the checkpoint");
-            }
-        }
-        Ok(saved)
+        Ok((saved, legacy))
     }
 }
 
@@ -481,6 +667,11 @@ fn intern_ext(s: &str) -> Option<&'static str> {
     crate::signatures::SIGNATURES
         .iter()
         .map(|sig| sig.ext)
+        // ZIP and OLE classification can produce more specific extensions.
+        .chain([
+            "epub", "odt", "ods", "odp", "apk", "docx", "xlsx", "pptx", "jar", "msi", "msg", "ppt",
+            "doc", "xls",
+        ])
         .find(|e| *e == s)
 }
 

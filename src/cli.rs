@@ -117,7 +117,7 @@ pub struct VerifyArgs {
 
 #[derive(Parser)]
 pub struct ImageArgs {
-    /// Linux only: require an exclusive, kernel read-only whole disk with
+    /// Linux or Windows: require a kernel read-only whole disk with
     /// persistent identity, fingerprints, and a separate output disk.
     #[arg(long, requires = "map")]
     pub guarded_device: bool,

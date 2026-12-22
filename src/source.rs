@@ -14,6 +14,8 @@ use anyhow::{bail, Context, Result};
 pub struct Source {
     #[cfg(windows)]
     pub(crate) path: std::path::PathBuf,
+    #[cfg(windows)]
+    pub(crate) disk: Option<crate::image::windows::Disk>,
     #[cfg(target_os = "linux")]
     pub(crate) protected: bool,
     file: File,
@@ -83,6 +85,21 @@ impl Source {
         &self.file
     }
 
+    #[cfg(windows)]
+    pub(crate) fn lock_scan_input(&self) -> Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let guard = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&self.path)?;
+        if same_file::Handle::from_file(guard.try_clone()?)?
+            != same_file::Handle::from_file(self.file.try_clone()?)?
+        {
+            bail!("scan input was replaced");
+        }
+        Ok(guard)
+    }
+
     /// Scan keys must distinguish independent files even when Windows copies
     /// retain timestamps. Do not change legacy v2 imaging stamp serialization.
     pub(crate) fn scan_stamp(&self) -> Result<String> {
@@ -104,6 +121,12 @@ impl Source {
 
     /// Reject a destination that resolves to the already-open source.
     pub fn check_output_path(&self, path: &Path) -> Result<()> {
+        #[cfg(windows)]
+        if self.disk.is_some() {
+            crate::image::windows::ordinary_path(path)?;
+            existing_file(path)?;
+            return Ok(());
+        }
         if let Some(target) = existing_file(path)? {
             reject_alias(&self.file, &target)?;
         }
@@ -114,7 +137,11 @@ impl Source {
     pub fn write_sidecar(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         self.check_output_path(path)?;
         #[cfg(target_os = "linux")]
-        if self.protected {
+        let guarded = self.protected;
+        #[cfg(windows)]
+        let guarded = self.disk.is_some();
+        #[cfg(any(target_os = "linux", windows))]
+        if guarded {
             let parent = path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -123,6 +150,7 @@ impl Source {
             tmp.write_all(bytes)?;
             tmp.as_file().sync_all()?;
             tmp.persist_noclobber(path).map_err(|e| e.error)?;
+            #[cfg(unix)]
             File::open(parent)?.sync_all()?;
             return Ok(());
         }
@@ -159,12 +187,26 @@ impl Source {
         Ok(Source {
             #[cfg(windows)]
             path: path.to_owned(),
+            #[cfg(windows)]
+            disk: None,
             #[cfg(target_os = "linux")]
             protected: false,
             file,
             size,
             #[cfg(target_os = "linux")]
             broker: None,
+        })
+    }
+
+    /// Open an already read-only Windows whole disk with a verified identity.
+    #[cfg(windows)]
+    pub fn open_protected(path: &Path) -> Result<Self> {
+        let (file, disk) = crate::image::windows::open_disk(path)?;
+        Ok(Self {
+            path: path.to_owned(),
+            size: disk.size,
+            file,
+            disk: Some(disk),
         })
     }
 

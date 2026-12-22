@@ -80,5 +80,6 @@ rustix = { version = "1", features = ["fs"] }
 # Safe handle identity, volume checks and write-through checkpoint replacement.
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
+file-id = "0.2.3"
 winsafe = { version = "0.0.29", features = ["kernel"] }
 atomicwrites = "0.4.4"
