@@ -52,7 +52,8 @@ pub(super) fn publish(
     guard: Option<&Guard<'_>>,
 ) -> Result<File> {
     tmp.as_file().sync_all()?;
-    let file = if let Some(g) = guard {
+    // Windows uses a separate delete-on-close claim and write-through publish.
+    let file = if let Some(g) = guard.filter(|_| !cfg!(windows)) {
         tmp.as_file().try_lock()?;
         let mut owner = g.owner.borrow_mut();
         let file = if let Some(old) = owner.as_ref() {

@@ -26,13 +26,15 @@ mod checkpoint;
 #[cfg(target_os = "linux")]
 mod device;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 use crate::source::{
     check_distinct_paths, existing_file, file_stamp, reject_alias, replace_checkpoint, Source,
 };
 use checkpoint::{Pending, V3};
 #[cfg(target_os = "linux")]
 pub use device::image_device;
+#[cfg(windows)]
+pub use windows::image_device;
 
 /// How much we attempt to read (and write) per iteration.
 const IMAGE_CHUNK: usize = 4 * 1024 * 1024; // 4 MiB
@@ -150,6 +152,10 @@ pub fn image<S: BlockSource>(
     opts: &ImageOptions,
     progress: &dyn ProgressSink,
 ) -> Result<ImageStats> {
+    #[cfg(windows)]
+    if src.backing_path().is_some_and(windows::device_path) {
+        bail!("Windows disk imaging requires --guarded-device");
+    }
     image_inner(src, opts, progress, None)
 }
 
@@ -179,6 +185,9 @@ fn image_inner<S: BlockSource>(
         }
     }
 
+    let source = src.backing_file();
+    #[cfg(windows)]
+    let source = source.filter(|_| guard.is_none());
     if let Some(parent) = opts.output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -187,11 +196,11 @@ fn image_inner<S: BlockSource>(
     }
     if let Some(map) = &opts.map {
         check_distinct_paths(&opts.output, map)?;
-        if let (Some(source), Some(sidecar)) = (src.backing_file(), existing_file(map)?) {
+        if let (Some(source), Some(sidecar)) = (source, existing_file(map)?) {
             reject_alias(source, &sidecar)?;
         }
     }
-    if let (Some(source), Some(target)) = (src.backing_file(), existing_file(&opts.output)?) {
+    if let (Some(source), Some(target)) = (source, existing_file(&opts.output)?) {
         reject_alias(source, &target)?;
     }
     #[cfg(windows)]
@@ -201,7 +210,7 @@ fn image_inner<S: BlockSource>(
             (g.check)(false)?;
             Some(g.stamp.clone())
         }
-        None => src.backing_file().and_then(|file| file_stamp(file).ok()),
+        None => source.and_then(|file| file_stamp(file).ok()),
     };
     // Validate the actual opened handle before truncating or copying.
     let mut open = OpenOptions::new();
@@ -225,11 +234,11 @@ fn image_inner<S: BlockSource>(
     }
     out.try_lock()
         .context("locking image output for exclusive use")?;
-    if let Some(source) = src.backing_file() {
+    if let Some(source) = source {
         reject_alias(source, &out)?;
     }
     #[cfg(windows)]
-    let windows_source = windows::protect_source(src, opts, &out)?;
+    let windows_source = windows::protect_source(src, opts, &out, guard.is_some())?;
     let checkpoint = Checkpoint {
         #[cfg(windows)]
         windows_map: std::cell::RefCell::new(if windows_source.is_some() {
@@ -244,9 +253,11 @@ fn image_inner<S: BlockSource>(
         }),
         #[cfg(windows)]
         windows_source,
+        #[cfg(windows)]
+        windows_paths: Some((src.backing_path(), &opts.output)),
         guard: guard.as_ref(),
         map: opts.map.as_deref(),
-        source: src.backing_file(),
+        source,
         source_stamp: source_stamp.as_deref(),
         start,
         end,
@@ -263,6 +274,7 @@ fn image_inner<S: BlockSource>(
         if checkpoint.source_stamp.is_none() {
             bail!("safe resume requires an identifiable regular-file source");
         }
+        #[cfg(not(windows))]
         if let Some(g) = &guard {
             let owned = File::open(path)?;
             owned.try_lock().context("locking guarded map")?;
@@ -604,6 +616,8 @@ const MAP_HEADER: &str = "# unearth image map v2";
 
 struct Checkpoint<'a> {
     #[cfg(windows)]
+    windows_paths: Option<(Option<&'a std::path::Path>, &'a std::path::Path)>,
+    #[cfg(windows)]
     windows_source: Option<File>,
     #[cfg(windows)]
     windows_map: std::cell::RefCell<Option<String>>,
@@ -623,6 +637,7 @@ impl Checkpoint<'_> {
             if file_stamp(out)? != file_stamp(&File::open(g.output)?)? {
                 bail!("guarded output was replaced");
             }
+            #[cfg(not(windows))]
             if let Some(owned) = g.owner.borrow().as_ref() {
                 if file_stamp(owned)? != file_stamp(&File::open(path)?)? {
                     bail!("guarded map was replaced");
@@ -982,6 +997,8 @@ mod tests {
         let checkpoint = Checkpoint {
             #[cfg(windows)]
             windows_source: None,
+            #[cfg(windows)]
+            windows_paths: None,
             #[cfg(windows)]
             windows_map: Default::default(),
             guard: None,

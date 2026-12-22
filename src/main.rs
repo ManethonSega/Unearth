@@ -1430,13 +1430,13 @@ fn image(args: ImageArgs) -> Result<()> {
 
     let started = std::time::Instant::now();
     let source = if args.guarded_device {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             Source::open_protected(&args.source)?
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
-            anyhow::bail!("--guarded-device requires Linux");
+            anyhow::bail!("--guarded-device requires Linux or Windows");
         }
     } else {
         Source::open(&args.source)?
@@ -1482,13 +1482,13 @@ fn image(args: ImageArgs) -> Result<()> {
     };
 
     let stats = if args.guarded_device {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             image::image_device(&source, &opts, progress.as_ref(), args.summary.as_deref())?
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
-            anyhow::bail!("--guarded-device requires Linux");
+            anyhow::bail!("--guarded-device requires Linux or Windows");
         }
     } else {
         image::image(&source, &opts, progress.as_ref())?

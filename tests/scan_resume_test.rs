@@ -147,3 +147,96 @@ fn completed_scan_checkpoint_makes_resume_a_noop() {
 fn all_sigs() -> Vec<&'static unearth::signatures::Signature> {
     unearth::signatures::select(&[]).unwrap()
 }
+
+#[cfg(windows)]
+#[test]
+fn legacy_checkpoint_is_replayed_before_migration() {
+    use std::fs::{self, File, FileTimes};
+    use std::os::windows::fs::FileTimesExt;
+    use std::time::UNIX_EPOCH;
+    use unearth::hash::{digest, to_hex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source.img");
+    let other = dir.path().join("other.img");
+    let out = dir.path().join("out");
+    let checkpoint = dir.path().join("scan.chk");
+    let mut image = vec![0; 32768];
+    let first = common::jpeg(&[11; 1024]);
+    let second = common::jpeg(&[22; 1024]);
+    image[512..512 + first.len()].copy_from_slice(&first);
+    image[16384..16384 + second.len()].copy_from_slice(&second);
+    fs::write(&input, &image).unwrap();
+    let mut options = opts(&out, &checkpoint, false);
+    options.dedup = true;
+    options.organize = true;
+    options.max_files = Some(1);
+    let active = all_sigs();
+    let source = Source::open(&input).unwrap();
+    let saved = carver::carve(&source, &active, &options, &NoProgress).unwrap();
+    assert_eq!(saved.files.len(), 1);
+    let export = out.join(&saved.files[0].name);
+    let original = same_file::Handle::from_path(&export).unwrap();
+
+    // Reconstruct the old producer independently. It saved the next signature
+    // offset, which can fall inside the last successfully exported JPEG.
+    let m = fs::metadata(&input).unwrap();
+    let created = m.created().unwrap();
+    let modified = m.modified().unwrap();
+    let root = fs::canonicalize(&out).unwrap();
+    let old = format!(
+        "32768:{}:{} {root:?} 0 32768 0 None false true true true 1 {active:?}",
+        created.duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        modified.duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    );
+    let key = format!("key {}", to_hex(&digest(old.as_bytes())));
+    let current = fs::read_to_string(&checkpoint).unwrap();
+    let body = current.rsplit_once("checksum ").unwrap().0;
+    let body = body.replace(body.lines().nth(1).unwrap(), &key);
+    let legacy = format!("{body}checksum {}\n", to_hex(&digest(body.as_bytes())));
+    fs::write(&checkpoint, &legacy).unwrap();
+    options.resume = true;
+    options.max_files = None;
+    let copy_times = || {
+        File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_times(FileTimes::new().set_created(created).set_modified(modified))
+            .unwrap();
+    };
+    image[512..512 + first.len()].fill(0);
+    fs::write(&other, &image).unwrap();
+    copy_times();
+    let err = carver::carve(
+        &Source::open(&other).unwrap(),
+        &active,
+        &options,
+        &NoProgress,
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("replay"), "{err}");
+    assert_eq!(fs::read_to_string(&checkpoint).unwrap(), legacy);
+    assert_eq!(fs::read(&export).unwrap(), first);
+    fs::write(&export, b"tampered").unwrap();
+    assert!(carver::carve(&source, &active, &options, &NoProgress).is_err());
+    assert_eq!(fs::read_to_string(&checkpoint).unwrap(), legacy);
+    fs::write(&export, &first).unwrap();
+    let result = carver::carve(&source, &active, &options, &NoProgress).unwrap();
+    assert_eq!(result.files.len(), 2);
+    assert_eq!(original, same_file::Handle::from_path(&export).unwrap());
+    assert_eq!(fs::read(out.join(&result.files[1].name)).unwrap(), second);
+    let upgraded = fs::read_to_string(&checkpoint).unwrap();
+    assert!(!upgraded.contains(&key));
+    fs::copy(&input, &other).unwrap();
+    copy_times();
+    assert!(carver::carve(
+        &Source::open(&other).unwrap(),
+        &active,
+        &options,
+        &NoProgress
+    )
+    .is_err());
+    assert_eq!(fs::read_to_string(&checkpoint).unwrap(), upgraded);
+}

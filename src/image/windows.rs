@@ -1,6 +1,9 @@
-//! Windows v3 is restricted to regular files on local fixed NTFS volumes.
+//! Windows v3 checks the storage capabilities of the actual job.
 //! Never infer identity from timestamps, drive letters or size alone.
 use super::*;
+mod disk;
+pub use disk::image_device;
+pub(crate) use disk::{device_path, open_disk, Disk};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 use winapi_util::file::{information, typ};
@@ -13,7 +16,7 @@ pub(super) fn protect_output(open: &mut OpenOptions) {
     open.share_mode(SHARE_READ);
 }
 
-pub(super) fn ordinary_path(path: &Path) -> Result<()> {
+pub(crate) fn ordinary_path(path: &Path) -> Result<()> {
     for part in path.components() {
         if let Component::Normal(name) = part {
             let name = name.to_str().context("non-Unicode imaging path")?;
@@ -25,19 +28,32 @@ pub(super) fn ordinary_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn local_ntfs(path: &Path) -> Result<Option<u64>> {
+struct Volume {
+    serial: u64,
+    kind: String,
+}
+
+fn volume(path: &Path) -> Result<Volume> {
     let path = fs::canonicalize(path)?;
     let name = path.to_str().context("non-Unicode volume path")?;
     let name = name.strip_prefix(r"\\?\").unwrap_or(name);
-    if name.as_bytes().get(1) != Some(&b':') {
-        return Ok(None);
-    }
-    let root = GetVolumePathName(name)?;
+    let unc = name
+        .strip_prefix(r"UNC\")
+        .or_else(|| name.strip_prefix(r"\\"));
+    let root = if let Some(unc) = unc {
+        let mut parts = unc.split('\\');
+        let server = parts.next().context("missing server")?;
+        let share = parts.next().context("missing share")?;
+        format!(r"\\{server}\{share}\")
+    } else {
+        GetVolumePathName(name)?
+    };
     match GetDriveType(Some(&root)) {
-        co::DRIVE::FIXED => {}
-        co::DRIVE::REMOTE | co::DRIVE::REMOVABLE | co::DRIVE::RAMDISK | co::DRIVE::CDROM => {
-            return Ok(None)
-        }
+        co::DRIVE::FIXED
+        | co::DRIVE::REMOTE
+        | co::DRIVE::REMOVABLE
+        | co::DRIVE::RAMDISK
+        | co::DRIVE::CDROM => {}
         _ => bail!("cannot determine Windows volume type"),
     }
     let mut serial = 0;
@@ -50,13 +66,56 @@ fn local_ntfs(path: &Path) -> Result<Option<u64>> {
         None,
         Some(&mut kind),
     )?;
-    if !kind.eq_ignore_ascii_case("NTFS") {
-        return Ok(None);
+    if serial == 0 || kind.is_empty() {
+        bail!("v3 requires an identifiable Windows volume");
     }
-    if serial == 0 {
-        bail!("v3 requires an identifiable NTFS volume");
+    Ok(Volume {
+        serial: u64::from(serial),
+        kind: kind.to_ascii_lowercase(),
+    })
+}
+
+// Source and destination handles deny replacement while resolving the wider
+// ID. ReFS can return the same low 64 bits for two independent files.
+pub(super) fn identity_at(file: &File, path: Option<&Path>) -> Result<String> {
+    let Some(path) = path else {
+        return identity(file);
+    };
+    let vol = volume(path)?;
+    let info = information(file)?;
+    if info.volume_serial_number() != vol.serial
+        || same_file::Handle::from_file(file.try_clone()?)? != same_file::Handle::from_path(path)?
+    {
+        bail!("Windows file or volume changed");
     }
-    Ok(Some(u64::from(serial)))
+    if vol.kind == "refs" {
+        if !file.metadata()?.is_file() || !typ(file)?.is_disk() || info.number_of_links() != 1 {
+            bail!("ReFS requires a uniquely identified single-link disk file");
+        }
+        let file_id::FileId::HighRes {
+            volume_serial_number,
+            file_id,
+        } = file_id::get_high_res_file_id(path)?
+        else {
+            bail!("missing full ReFS ID")
+        };
+        if file_id == 0 || volume_serial_number == 0 {
+            bail!("empty ReFS identity")
+        }
+        let birth = info.creation_time().context("missing ReFS creation time")?;
+        return Ok(format!("refs:{volume_serial_number}:{file_id}:{birth}"));
+    }
+    let id = identity(file)?;
+    // Preserve the original NTFS serialization byte for byte.
+    if vol.kind == "ntfs" {
+        Ok(id)
+    } else {
+        Ok(format!(
+            "{}:{}",
+            crate::hash::to_hex(&crate::hash::digest(vol.kind.as_bytes())),
+            &id[5..]
+        ))
+    }
 }
 
 pub(super) fn identity(file: &File) -> Result<String> {
@@ -95,45 +154,50 @@ pub(super) fn claim(map: &Path) -> Result<File> {
 }
 
 pub(super) fn map_identity(path: &Path) -> Result<Option<String>> {
-    existing_file(path)?.as_ref().map(identity).transpose()
+    existing_file(path)?
+        .as_ref()
+        .map(|file| identity_at(file, Some(path)))
+        .transpose()
 }
 
-// A missing capability keeps fresh jobs on v2. A lock conflict or changed
-// path on an eligible volume must stop the job, never weaken validation.
+// A failed identity or sharing check must never silently select v2.
 pub(super) fn protect_source<S: BlockSource>(
     src: &S,
     opts: &ImageOptions,
     out: &File,
+    guarded: bool,
 ) -> Result<Option<File>> {
-    let (Some(path), Some(file), Some(map)) =
-        (src.backing_path(), src.backing_file(), opts.map.as_deref())
-    else {
+    let (Some(file), Some(map)) = (src.backing_file(), opts.map.as_deref()) else {
         return Ok(None);
     };
-    ordinary_path(path)?;
     let parent = map
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let (Some(input_volume), Some(output_volume), Some(_)) = (
-        local_ntfs(path)?,
-        local_ntfs(&opts.output)?,
-        local_ntfs(parent)?,
-    ) else {
+    volume(parent)?;
+    let output_volume = volume(&opts.output)?;
+    let end = opts.end.unwrap_or(src.size()).min(src.size());
+    if matches!(output_volume.kind.as_str(), "fat" | "fat32")
+        && end.saturating_sub(opts.start) > u32::MAX as u64
+    {
+        bail!("image exceeds the FAT file size limit, choose another destination");
+    }
+    identity_at(out, Some(&opts.output))?;
+    if guarded {
+        return Ok(Some(file.try_clone()?));
+    }
+    let Some(path) = src.backing_path() else {
         return Ok(None);
     };
+    ordinary_path(path)?;
     let lock = OpenOptions::new()
         .read(true)
         .share_mode(SHARE_READ)
         .open(path)
         .context("protecting Windows source against concurrent writes")?;
-    if identity(&lock)? != identity(file)?
-        || information(file)?.volume_serial_number() != input_volume
-        || information(out)?.volume_serial_number() != output_volume
-    {
+    if identity_at(&lock, Some(path))? != identity_at(file, Some(path))? {
         bail!("Windows imaging file or volume changed");
     }
-    identity(out)?;
     Ok(Some(lock))
 }
 
@@ -213,7 +277,7 @@ mod tests {
     #[test]
     fn missing_volume_path_is_an_error_not_an_unsupported_volume() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(local_ntfs(&tmp.path().join("missing")).is_err());
+        assert!(volume(&tmp.path().join("missing")).is_err());
     }
 
     #[test]

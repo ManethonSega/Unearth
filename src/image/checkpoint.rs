@@ -29,7 +29,7 @@ pub(super) struct V3 {
 
 // File identity must survive legitimate writes. The source continues to use
 // the stronger v2 stamp including size and modification/change timestamps.
-pub(super) fn output_identity(file: &File) -> Result<String> {
+pub(super) fn output_identity(_cp: &Checkpoint<'_>, file: &File) -> Result<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -44,7 +44,7 @@ pub(super) fn output_identity(file: &File) -> Result<String> {
     }
     #[cfg(windows)]
     {
-        windows::identity(file)
+        windows::identity_at(file, _cp.windows_paths.map(|p| p.1))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -112,8 +112,14 @@ fn source_identity(cp: &Checkpoint<'_>) -> Result<String> {
         let file = cp
             .windows_source
             .as_ref()
-            .context("Windows v3 requires local NTFS files")?;
-        Ok(format!("{}:{stamp}", windows::identity(file)?))
+            .context("missing Windows v3 source")?;
+        if cp.guard.is_some() {
+            return Ok(stamp.to_owned());
+        }
+        Ok(format!(
+            "{}:{stamp}",
+            windows::identity_at(file, cp.windows_paths.and_then(|p| p.0))?
+        ))
     }
     #[cfg(not(windows))]
     Ok(stamp.to_owned())
@@ -132,7 +138,7 @@ impl V3 {
     pub fn new(cp: &Checkpoint<'_>, out: &File) -> Result<Self> {
         Ok(Self {
             source: source_identity(cp)?,
-            output: output_identity(out)?,
+            output: output_identity(cp, out)?,
             start: cp.start,
             end: cp.end,
             pos: cp.start,
@@ -284,7 +290,7 @@ impl V3 {
     pub fn verify(&self, cp: &Checkpoint<'_>, out: &File) -> Result<()> {
         let len = out.metadata()?.len();
         if self.source != source_identity(cp)?
-            || self.output != output_identity(out)?
+            || self.output != output_identity(cp, out)?
             || len < self.pos - self.start
             || len > self.end - self.start
         {
@@ -376,7 +382,7 @@ impl V3 {
 
     fn persist(&mut self, cp: &Checkpoint<'_>, out: &File) -> Result<()> {
         cp.check(out)?;
-        if self.output != output_identity(out)? {
+        if self.output != output_identity(cp, out)? {
             bail!("image destination identity changed");
         }
         out.sync_all()?;
@@ -393,7 +399,7 @@ impl V3 {
             let journal = journal::Journal::create(path, &text, cp.guard)?;
             #[cfg(windows)]
             cp.windows_map
-                .replace(Some(windows::identity(&journal.file)?));
+                .replace(Some(windows::identity_at(&journal.file, Some(path))?));
             self.journal = Some(journal);
             Ok(())
         } else if cp.guard.is_some() || cfg!(windows) {
@@ -405,7 +411,8 @@ impl V3 {
             tmp.write_all(text.as_bytes())?;
             let _file = journal::publish(tmp, path, cp.guard)?;
             #[cfg(windows)]
-            cp.windows_map.replace(Some(windows::identity(&_file)?));
+            cp.windows_map
+                .replace(Some(windows::identity_at(&_file, Some(path))?));
             Ok(())
         } else {
             replace_checkpoint(path, text.as_bytes())
@@ -666,6 +673,8 @@ mod tests {
             windows_source: Some(source.file().try_clone().unwrap()),
             #[cfg(windows)]
             windows_map: Default::default(),
+            #[cfg(windows)]
+            windows_paths: None,
             guard: None,
             map: Some(&map),
             source: Some(source.file()),
@@ -876,6 +885,8 @@ mod tests {
             windows_source: Some(source.file().try_clone().unwrap()),
             #[cfg(windows)]
             windows_map: Default::default(),
+            #[cfg(windows)]
+            windows_paths: None,
             guard: None,
             map: Some(&map),
             source: Some(source.file()),
