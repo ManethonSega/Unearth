@@ -25,6 +25,8 @@ use crate::carver::ProgressSink;
 mod checkpoint;
 #[cfg(target_os = "linux")]
 mod device;
+#[cfg(windows)]
+mod windows;
 use crate::source::{
     check_distinct_paths, existing_file, file_stamp, reject_alias, replace_checkpoint, Source,
 };
@@ -115,6 +117,10 @@ pub struct ImageStats {
 /// A positioned byte source. Abstracted so the bad-sector path can be tested
 /// with an injected fault; [`Source`] is the production implementation.
 pub trait BlockSource {
+    #[cfg(windows)]
+    fn backing_path(&self) -> Option<&std::path::Path> {
+        None
+    }
     fn size(&self) -> u64;
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize>;
     fn backing_file(&self) -> Option<&File> {
@@ -123,6 +129,10 @@ pub trait BlockSource {
 }
 
 impl BlockSource for Source {
+    #[cfg(windows)]
+    fn backing_path(&self) -> Option<&std::path::Path> {
+        Some(&self.path)
+    }
     fn size(&self) -> u64 {
         self.size
     }
@@ -161,6 +171,13 @@ fn image_inner<S: BlockSource>(
     let end = opts.end.unwrap_or(src.size()).min(src.size());
     let start = opts.start.min(end);
     let total = end - start;
+    #[cfg(windows)]
+    {
+        windows::ordinary_path(&opts.output)?;
+        if let Some(path) = &opts.map {
+            windows::ordinary_path(path)?;
+        }
+    }
 
     if let Some(parent) = opts.output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -177,20 +194,14 @@ fn image_inner<S: BlockSource>(
     if let (Some(source), Some(target)) = (src.backing_file(), existing_file(&opts.output)?) {
         reject_alias(source, &target)?;
     }
+    #[cfg(windows)]
+    let _claim = opts.map.as_deref().map(windows::claim).transpose()?;
     let source_stamp = match &guard {
         Some(g) => {
             (g.check)(false)?;
             Some(g.stamp.clone())
         }
         None => src.backing_file().and_then(|file| file_stamp(file).ok()),
-    };
-    let checkpoint = Checkpoint {
-        guard: guard.as_ref(),
-        map: opts.map.as_deref(),
-        source: src.backing_file(),
-        source_stamp: source_stamp.as_deref(),
-        start,
-        end,
     };
     // Validate the actual opened handle before truncating or copying.
     let mut open = OpenOptions::new();
@@ -199,6 +210,8 @@ fn image_inner<S: BlockSource>(
         use std::os::unix::fs::OpenOptionsExt;
         open.mode(0o600);
     }
+    #[cfg(windows)]
+    windows::protect_output(&mut open);
     let mut out = open
         .read(true)
         .write(true)
@@ -215,6 +228,29 @@ fn image_inner<S: BlockSource>(
     if let Some(source) = src.backing_file() {
         reject_alias(source, &out)?;
     }
+    #[cfg(windows)]
+    let windows_source = windows::protect_source(src, opts, &out)?;
+    let checkpoint = Checkpoint {
+        #[cfg(windows)]
+        windows_map: std::cell::RefCell::new(if windows_source.is_some() {
+            let path = opts.map.as_deref().context("missing Windows map")?;
+            let id = windows::map_identity(path)?;
+            if !opts.resume && id.is_some() {
+                bail!("use a new Windows map path or resume the existing image");
+            }
+            id
+        } else {
+            None
+        }),
+        #[cfg(windows)]
+        windows_source,
+        guard: guard.as_ref(),
+        map: opts.map.as_deref(),
+        source: src.backing_file(),
+        source_stamp: source_stamp.as_deref(),
+        start,
+        end,
+    };
     if let Some(map) = checkpoint.map {
         if let Some(sidecar) = existing_file(map)? {
             reject_alias(&out, &sidecar)?;
@@ -265,34 +301,31 @@ fn image_inner<S: BlockSource>(
             (saved.pos, saved.bad)
         }
     } else {
-        if guard.is_some() {
+        let required = guard.is_some();
+        #[cfg(windows)]
+        let required = required || checkpoint.windows_source.is_some();
+        if required {
             checkpoint.check(&out)?;
-            checkpoint::output_identity(&out)
-                .context("guarded device requires a stable output identity")?;
+            v3 = Some(V3::new(&checkpoint, &out)?);
+        } else if checkpoint.map.is_some() && checkpoint.source_stamp.is_some() {
+            v3 = V3::new(&checkpoint, &out).ok();
         }
         out.set_len(0)?;
         out.set_len(total)
             .with_context(|| format!("sizing image {}", opts.output.display()))?;
-        if checkpoint.map.is_some() && checkpoint.source_stamp.is_some() {
-            if let Ok(mut state) = V3::new(&checkpoint, &out) {
-                // Make the destination directory entry durable too, even if
-                // the map is on a different filesystem.
-                #[cfg(unix)]
-                File::open(
-                    opts.output
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| std::path::Path::new(".")),
-                )?
-                .sync_all()?;
-                state.save_progress(&checkpoint, &out, start, &[])?;
-                v3 = Some(state);
-            }
-        }
-        if v3.is_none() {
-            if guard.is_some() {
-                bail!("guarded imaging cannot fall back to v2");
-            }
+        if let Some(state) = v3.as_mut() {
+            // Make the destination directory entry durable too, even if
+            // the map is on a different filesystem.
+            #[cfg(unix)]
+            File::open(
+                opts.output
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+            )?
+            .sync_all()?;
+            state.save_progress(&checkpoint, &out, start, &[])?;
+        } else {
             checkpoint.save(&out, start, &[])?;
         }
         (start, Vec::new())
@@ -570,6 +603,10 @@ fn retry_bad_regions<S: BlockSource>(
 const MAP_HEADER: &str = "# unearth image map v2";
 
 struct Checkpoint<'a> {
+    #[cfg(windows)]
+    windows_source: Option<File>,
+    #[cfg(windows)]
+    windows_map: std::cell::RefCell<Option<String>>,
     guard: Option<&'a Guard<'a>>,
     map: Option<&'a std::path::Path>,
     source: Option<&'a File>,
@@ -943,6 +980,10 @@ mod tests {
             },
         ];
         let checkpoint = Checkpoint {
+            #[cfg(windows)]
+            windows_source: None,
+            #[cfg(windows)]
+            windows_map: Default::default(),
             guard: None,
             map: Some(&path),
             source: None,

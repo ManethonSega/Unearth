@@ -74,3 +74,22 @@ WWID. A disk advertising an unreadable WWID can prevent the uniqueness check.
 The host and its caches survive this test. Real power loss, USB bridges,
 failing media, non-cooperating writers and full-size physical disks need
 separate testing. Sampling cannot establish that all source bytes are unchanged.
+
+## Native Windows
+
+The [Windows workflow](../../.github/workflows/windows.yml) runs on native
+Windows Server 2022 x64 MSVC. It checks the fixed NTFS temporary volume before
+running the full stable suite, Clippy and the imaging subset on Rust 1.89.
+Run the same checks from a Windows checkout with both toolchains installed.
+
+```powershell
+cargo test --locked --workspace --no-fail-fast
+cargo clippy --locked --all-targets -- -D warnings
+cargo +1.89.0-x86_64-pc-windows-msvc test --locked --lib image::
+```
+
+The tests cover subprocess exit before and after the first periodic commit,
+sparse tail cleanup, interrupted retries, torn journal headers, legacy v2,
+Unicode paths, duplicate map claims, hard links, alternate streams, writer
+conflicts and timestamp-preserving source edits or replacements. These are
+temporary file tests. They do not exercise physical drives or a power cut.

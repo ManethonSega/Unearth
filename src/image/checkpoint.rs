@@ -42,7 +42,11 @@ pub(super) fn output_identity(file: &File) -> Result<String> {
         let birth = m.created()?.duration_since(std::time::UNIX_EPOCH)?;
         Ok(format!("{}:{}:{}", m.dev(), m.ino(), birth.as_nanos()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::identity(file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
         bail!("v3 image identity is unavailable on this platform")
@@ -101,10 +105,33 @@ fn hash_span(out: &File, offset: u64, len: u64, start: u64, pending: &[Pending])
     Ok(to_hex(&h.finalize()))
 }
 
+fn source_identity(cp: &Checkpoint<'_>) -> Result<String> {
+    let stamp = cp.source_stamp.context("missing source identity")?;
+    #[cfg(windows)]
+    {
+        let file = cp
+            .windows_source
+            .as_ref()
+            .context("Windows v3 requires local NTFS files")?;
+        Ok(format!("{}:{stamp}", windows::identity(file)?))
+    }
+    #[cfg(not(windows))]
+    Ok(stamp.to_owned())
+}
+
+#[cfg(windows)]
+fn verify_map_owner(cp: &Checkpoint<'_>) -> Result<()> {
+    let path = cp.map.context("missing map path")?;
+    if *cp.windows_map.borrow() != windows::map_identity(path)? {
+        bail!("Windows map changed during imaging");
+    }
+    Ok(())
+}
+
 impl V3 {
     pub fn new(cp: &Checkpoint<'_>, out: &File) -> Result<Self> {
         Ok(Self {
-            source: cp.source_stamp.context("missing source identity")?.into(),
+            source: source_identity(cp)?,
             output: output_identity(out)?,
             start: cp.start,
             end: cp.end,
@@ -256,7 +283,7 @@ impl V3 {
 
     pub fn verify(&self, cp: &Checkpoint<'_>, out: &File) -> Result<()> {
         let len = out.metadata()?.len();
-        if Some(self.source.as_str()) != cp.source_stamp
+        if self.source != source_identity(cp)?
             || self.output != output_identity(out)?
             || len < self.pos - self.start
             || len > self.end - self.start
@@ -282,7 +309,49 @@ impl V3 {
         if file_stamp(out)? != stamp {
             bail!("image changed during resume verification");
         }
+        #[cfg(windows)]
+        {
+            self.verify_source_bytes(cp, out)?;
+            verify_map_owner(cp)?;
+        }
         cp.check_commit(out)?;
+        Ok(())
+    }
+
+    // NTFS last-write time can be restored. Compare the committed readable
+    // ranges with the protected source and check every outstanding redo byte.
+    #[cfg(windows)]
+    fn verify_source_bytes(&self, cp: &Checkpoint<'_>, mut out: &File) -> Result<()> {
+        let mut source = cp
+            .windows_source
+            .as_ref()
+            .context("missing protected source")?;
+        let mut expected = vec![0; IMAGE_CHUNK];
+        let mut actual = vec![0; IMAGE_CHUNK];
+        let mut cursor = self.start;
+        for &(stop, bad_len) in self.bad.iter().chain(std::iter::once(&(self.pos, 0))) {
+            if cursor < stop {
+                source.seek(SeekFrom::Start(cursor))?;
+                out.seek(SeekFrom::Start(cursor - self.start))?;
+            }
+            while cursor < stop {
+                let n = (stop - cursor).min(IMAGE_CHUNK as u64) as usize;
+                source.read_exact(&mut expected[..n])?;
+                out.read_exact(&mut actual[..n])?;
+                if actual[..n] != expected[..n] {
+                    bail!("Windows source differs from the committed image");
+                }
+                cursor += n as u64;
+            }
+            cursor = stop + bad_len;
+        }
+        for redo in &self.pending {
+            source.seek(SeekFrom::Start(redo.offset))?;
+            source.read_exact(&mut actual[..redo.bytes.len()])?;
+            if actual[..redo.bytes.len()] != redo.bytes {
+                bail!("Windows source differs from pending retry data");
+            }
+        }
         Ok(())
     }
 
@@ -314,21 +383,29 @@ impl V3 {
         let text = self.snapshot();
         cp.check_commit(out)?;
         let path = cp.map.context("missing v3 map path")?;
+        #[cfg(windows)]
+        verify_map_owner(cp)?;
         self.journal = None;
         if self.pos < self.end
             && (self.pos - self.start).is_multiple_of(HASH_SPAN)
             && !self.has_pending()
         {
-            self.journal = Some(journal::Journal::create(path, &text, cp.guard)?);
+            let journal = journal::Journal::create(path, &text, cp.guard)?;
+            #[cfg(windows)]
+            cp.windows_map
+                .replace(Some(windows::identity(&journal.file)?));
+            self.journal = Some(journal);
             Ok(())
-        } else if cp.guard.is_some() {
+        } else if cp.guard.is_some() || cfg!(windows) {
             let parent = path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(std::path::Path::new("."));
             let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
             tmp.write_all(text.as_bytes())?;
-            journal::publish(tmp, path, cp.guard)?;
+            let _file = journal::publish(tmp, path, cp.guard)?;
+            #[cfg(windows)]
+            cp.windows_map.replace(Some(windows::identity(&_file)?));
             Ok(())
         } else {
             replace_checkpoint(path, text.as_bytes())
@@ -376,6 +453,8 @@ impl V3 {
         if append {
             if let Some(j) = self.journal.as_mut().filter(|j| !j.full()) {
                 cp.check_commit(out)?;
+                #[cfg(windows)]
+                verify_map_owner(cp)?;
                 return j.append(
                     cp.map.context("missing journal")?,
                     self.hashes.last().context("missing span")?,
@@ -474,7 +553,7 @@ impl V3 {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use crate::carver::NoProgress;
@@ -583,6 +662,10 @@ mod tests {
         let source = Source::open(&input).unwrap();
         let stamp = file_stamp(source.file()).unwrap();
         let cp = Checkpoint {
+            #[cfg(windows)]
+            windows_source: Some(source.file().try_clone().unwrap()),
+            #[cfg(windows)]
+            windows_map: Default::default(),
             guard: None,
             map: Some(&map),
             source: Some(source.file()),
@@ -662,6 +745,10 @@ mod tests {
             seen: Mutex<HashSet<u64>>,
         }
         impl BlockSource for Flaky {
+            #[cfg(windows)]
+            fn backing_path(&self) -> Option<&Path> {
+                self.source.backing_path()
+            }
             fn size(&self) -> u64 {
                 self.source.size
             }
@@ -785,6 +872,10 @@ mod tests {
         let source = Source::open(&input).unwrap();
         let stamp = file_stamp(source.file()).unwrap();
         let cp = Checkpoint {
+            #[cfg(windows)]
+            windows_source: Some(source.file().try_clone().unwrap()),
+            #[cfg(windows)]
+            windows_map: Default::default(),
             guard: None,
             map: Some(&map),
             source: Some(source.file()),
@@ -792,7 +883,13 @@ mod tests {
             start: 0,
             end: 4096,
         };
-        cp.save(&File::open(&output).unwrap(), 4096, &[]).unwrap();
+        let writable = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&output)
+            .unwrap();
+        cp.save(&writable, 4096, &[]).unwrap();
+        drop(writable);
         let opts = ImageOptions {
             output: output.clone(),
             map: Some(map.clone()),

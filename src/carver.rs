@@ -305,7 +305,7 @@ impl<'a> ScanCheckpoint<'a> {
             return Ok(None);
         };
         source.check_output_path(path)?;
-        let source_stamp = crate::source::file_stamp(source.file())?;
+        let source_stamp = source.scan_stamp()?;
         let output = fs::canonicalize(&opts.output_dir)?;
         let key = format!(
             "{source_stamp} {output:?} {start} {end} {} {:?} {} {} {} {} {} {active:?}",
@@ -334,7 +334,7 @@ impl<'a> ScanCheckpoint<'a> {
         seen: &HashSet<[u8; 32]>,
         dedup: bool,
     ) -> Result<()> {
-        if crate::source::file_stamp(self.source.file())? != self.source_stamp {
+        if self.source.scan_stamp()? != self.source_stamp {
             anyhow::bail!("source changed during scan");
         }
         let mut s = format!("{CHECKPOINT_HEADER}\nkey {}\npos {pos}\n", self.key);

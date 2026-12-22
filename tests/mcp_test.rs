@@ -99,9 +99,9 @@ fn full_session_initializes_and_scans() {
 
     // `scan` starts a background job and returns a job_id.
     let scan_req = format!(
-        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"scan","arguments":{{"source":"{}","output_dir":"{}"}}}}}}"#,
-        img.display(),
-        out.display()
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"scan","arguments":{{"source":{},"output_dir":{}}}}}}}"#,
+        json::s(img.to_string_lossy()),
+        json::s(out.to_string_lossy())
     );
     let started = call(&scan_req);
     let job_id = started.get("job_id").unwrap().as_u64().unwrap();
@@ -146,8 +146,8 @@ fn full_session_initializes_and_scans() {
 
     // Triage the output directory: one jpg file, no duplicates.
     let tr = format!(
-        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"triage","arguments":{{"dir":"{}"}}}}}}"#,
-        out.display()
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"triage","arguments":{{"dir":{}}}}}}}"#,
+        json::s(out.to_string_lossy())
     );
     let triage = tool_result(&session(&[&tr])[0]);
     assert_eq!(triage.get("total_files").unwrap().as_u64(), Some(1));
@@ -176,9 +176,9 @@ fn image_runs_as_a_background_job() {
 
     // `image` starts a background job and returns a job_id.
     let image_req = format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"image","arguments":{{"source":"{}","output":"{}","sparse":false}}}}}}"#,
-        img.display(),
-        out.display()
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"image","arguments":{{"source":{},"output":{},"sparse":false}}}}}}"#,
+        json::s(img.to_string_lossy()),
+        json::s(out.to_string_lossy())
     );
     let started = call(&image_req);
     let job_id = started.get("job_id").unwrap().as_u64().unwrap();
@@ -250,18 +250,18 @@ fn list_volumes_and_undelete_tools() {
     std::fs::write(&img, common::ext_volume("notes.txt", b"hello mcp")).unwrap();
 
     let lv = format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"list_volumes","arguments":{{"source":"{}","deleted":true}}}}}}"#,
-        img.display()
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"list_volumes","arguments":{{"source":{},"deleted":true}}}}}}"#,
+        json::s(img.to_string_lossy())
     );
     let und = format!(
-        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"undelete","arguments":{{"source":"{}","output_dir":"{}"}}}}}}"#,
-        img.display(),
-        out.display()
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"undelete","arguments":{{"source":{},"output_dir":{}}}}}}}"#,
+        json::s(img.to_string_lossy()),
+        json::s(out.to_string_lossy())
     );
     let explicit = format!(
-        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"undelete","arguments":{{"source":"{}","output_dir":"{}","export_unverified_ext4":true}}}}}}"#,
-        img.display(),
-        out.display()
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"undelete","arguments":{{"source":{},"output_dir":{},"export_unverified_ext4":true}}}}}}"#,
+        json::s(img.to_string_lossy()),
+        json::s(out.to_string_lossy())
     );
     let resps = session(&[&lv, &und]);
 
@@ -314,8 +314,8 @@ fn list_volumes_and_undelete_tools() {
     // The agent can read the recovered file's bytes back for inspection.
     let recovered_path = out.join("notes.txt");
     let rf = format!(
-        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":"{}"}}}}}}"#,
-        recovered_path.display()
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":{}}}}}}}"#,
+        json::s(recovered_path.to_string_lossy())
     );
     let resps = session(&[&rf]);
     let read = tool_result(&resps[0]);
@@ -344,12 +344,12 @@ fn list_volumes_scan_finds_a_lost_partition() {
 
     // Without scan: nothing found.
     let plain = format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"list_volumes","arguments":{{"source":"{}"}}}}}}"#,
-        path.display()
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"list_volumes","arguments":{{"source":{}}}}}}}"#,
+        json::s(path.to_string_lossy())
     );
     let scanned = format!(
-        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"list_volumes","arguments":{{"source":"{}","scan":true}}}}}}"#,
-        path.display()
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"list_volumes","arguments":{{"source":{},"scan":true}}}}}}"#,
+        json::s(path.to_string_lossy())
     );
     let resps = session(&[&plain, &scanned]);
 
@@ -385,8 +385,8 @@ fn list_volumes_reports_the_partition_table() {
     std::fs::write(&path, &disk).unwrap();
 
     let lv = format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"list_volumes","arguments":{{"source":"{}"}}}}}}"#,
-        path.display()
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"list_volumes","arguments":{{"source":{}}}}}}}"#,
+        json::s(path.to_string_lossy())
     );
     let result = tool_result(&session(&[&lv])[0]);
     assert_eq!(
