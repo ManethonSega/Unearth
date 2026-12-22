@@ -192,9 +192,9 @@ pub fn image<S: BlockSource>(
         if checkpoint.source_stamp.is_none() {
             bail!("safe resume requires an identifiable regular-file source");
         }
-        let text = fs::read_to_string(path)?;
-        if text.lines().next() == Some(checkpoint::HEADER) {
-            let mut saved = V3::parse(&text, start, end)?;
+        let bytes = fs::read(path)?;
+        if !bytes.starts_with(MAP_HEADER.as_bytes()) {
+            let mut saved = V3::decode(&bytes, start, end)?;
             // Perform every identity/content check before mutating image or map.
             saved.verify(&checkpoint, &out)?;
             if saved.pos < end {
@@ -211,7 +211,7 @@ pub fn image<S: BlockSource>(
             result
         } else {
             // Existing v2 maps keep their original strict stamp semantics.
-            let saved = parse_map(&text, start, end)?;
+            let saved = parse_map(std::str::from_utf8(&bytes)?, start, end)?;
             if Some(saved.source.as_str()) != checkpoint.source_stamp
                 || saved.output != file_stamp(&out)?
                 || out.metadata()?.len() != total
