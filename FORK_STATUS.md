@@ -4,6 +4,16 @@
 
 [Results on main](#verification-on-main) · [Changes since 0.4.1](#changes-since-upstream-041) · [Imaging guide](README.md#image-a-failing-drive-first-recommended) · [ext4 recovery guide](README.md#review-unverified-ext4-metadata-candidates) · [Remaining limits](#remaining-limits)
 
+## Stage K-V qualification candidate
+
+The [supplemental qualification record](tests/imaging/STAGE_K_V.md) records
+the bounded 2 GiB dense/sparse benchmark, advanced USB and durable replay
+controls, simulated RAIDZ2 replacement and corruption repair, plus the full
+appliance VM fixture/preflight. Runtime Rust code is unchanged from the
+PR #14 merge; there is no new data-recovery claim. Full logical 4 TB
+traversal and installed TrueNAS appliance testing could not be completed
+in this lab and remain explicit gates. Stage K-P was not started.
+
 ## Verification on main
 
 ### PR #14 verification

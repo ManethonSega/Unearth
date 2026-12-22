@@ -30,6 +30,18 @@ not sustained 4 TB imaging or real power loss. Full installed TrueNAS appliance 
 
 [Qualification methods and limits](tests/imaging/README.md#stages-f-to-j-virtual-hardware-laboratory) · [Verification on main](FORK_STATUS.md#pr-14-verification)
 
+## Stage K-V: additional virtual qualification candidate
+
+New opt-in laboratory tests extend the earlier virtual limits. Full-span
+2 GiB sparse and dense imaging and resume matched independent SHA-256 hashes.
+Five USB fault controls, five storage-crash controls, and a 4 TB-member
+RAIDZ2 replacement, resilver and checksum-repair exercise passed. The source
+remained unchanged. The full 4 TB logical traversal and installed TrueNAS
+appliance remain open gates; only the full-appliance fixture, command plan and
+resource preflight were verified. No physical hardware tests were started.
+
+[Procedures and evidence](tests/imaging/STAGE_K_V.md)
+
 ## Earlier Windows improvements
 
 **22 December 2026 · [PR #12](https://github.com/ManethonSega/Unearth/pull/12) merged and verified.** Windows users can resume imaging on more storage types and continue older file carving jobs without exporting the same files twice.

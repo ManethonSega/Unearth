@@ -76,6 +76,34 @@ if test -f /disk/map; then
 fi
 umount /disk || fail
 """
+ADVANCED = """
+/bin/dmsetup create ue-replay --noudevsync --noudevrules --table '0 524288 linear /dev/vda 0' || fail
+mount -t ext4 /dev/dm-0 /disk || fail
+test -f /disk/map || fail
+# Corrupt both durable headers: refusal may not modify the affected files.
+cp /disk/map /tmp/original-map || fail
+dd if=/dev/zero of=/disk/map bs=4096 count=2 conv=notrunc 2>/dev/null || fail
+before=$(sha256sum /disk/image /disk/map) || fail
+if run --resume; then fail; fi
+test "$before" = "$(sha256sum /disk/image /disk/map)" || fail
+echo TORN_HEADERS_REFUSED
+cat /tmp/original-map > /disk/map || fail
+# A falsely persisted committed span must be detected even with an intact map.
+dd if=/disk/image of=/tmp/original-byte bs=1 count=1 2>/dev/null || fail
+printf '\\000' | dd of=/disk/image bs=1 count=1 conv=notrunc 2>/dev/null || fail
+before=$(sha256sum /disk/image /disk/map) || fail
+if run --resume; then fail; fi
+test "$before" = "$(sha256sum /disk/image /disk/map)" || fail
+echo COMMITTED_CORRUPTION_REFUSED
+dd if=/tmp/original-byte of=/disk/image bs=1 count=1 conv=notrunc 2>/dev/null || fail
+# An uncommitted tail can be dirty, but must be recopied byte-exactly.
+printf 'stale uncommitted data' | dd of=/disk/image bs=1 seek=67108864 conv=notrunc 2>/dev/null || fail
+run --resume || fail
+cmp /src/source /disk/image || fail
+grep -q '^pos 100663296$' /disk/map || fail
+echo TAIL_RECOPIED
+umount /disk || fail
+"""
 END = """
 umount /src || fail
 echo TEST_PASSED
@@ -124,9 +152,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("binary", "kernel", "modules", "busybox", "dmsetup", "replay-log", "bios", "firmware"):
         parser.add_argument("--"+key, type=Path, required=key not in ("bios", "firmware"))
+    parser.add_argument("--advanced", action="store_true", help="additional corruption and stale-tail controls")
     args = parser.parse_args()
     for key, path in vars(args).items():
-        if path:
+        if isinstance(path, Path):
             setattr(args, key, path.resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="ue-replay-", dir=".") as location:
         folder = Path(location).resolve()
@@ -165,6 +194,19 @@ def main():
                 raise RuntimeError("source changed")
             print(mark, "entry", entry, "durable-prefix replay passed, source unchanged",
                   [line for line in report.splitlines() if line.startswith(("Done.", "NO_DURABLE"))], flush=True)
+        if args.advanced:
+            shutil.copyfile(folder / "base", restored)
+            subprocess.run([args.replay_log, "--log", folder / "log", "--end-mark", "periodic",
+                            "--replay", restored], check=True)
+            report = boot(args, folder, "restored", ADVANCED)
+            for marker in ("TORN_HEADERS_REFUSED", "COMMITTED_CORRUPTION_REFUSED", "TAIL_RECOPIED"):
+                if marker not in report:
+                    raise RuntimeError("missing " + marker)
+            if digest(folder / "source-disk") != source_hash:
+                raise RuntimeError("source changed")
+            print("advanced replay passed: both headers corrupt, committed data corrupt, stale tail; source unchanged",
+                  flush=True)
+
 
 
 if __name__ == "__main__":
