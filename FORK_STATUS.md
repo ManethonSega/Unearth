@@ -1,15 +1,14 @@
 # Unearth fork status
 
-**22 December 2026 · [PR #12](https://github.com/ManethonSega/Unearth/pull/12) is on `main`.** Windows V3 now works across more storage types, guarded whole-disk input is available on Windows, and valid V1 and older V2 Windows carving checkpoints can migrate on resume. Windows V2 imaging checks now catch changes hidden by identical timestamps.
+**22 December 2026 · [PR #14](https://github.com/ManethonSega/Unearth/pull/14) is on `main`.** Linux guarded imaging supports independently identified, healthy local OpenZFS destinations and native sector alignment. Virtual 4 TB media, USB BOT/UAS, durable-write replay and RAIDZ2 were qualified using the actual TrueNAS SCALE 25.10.2 storage stack. All earlier fork improvements remain preserved.
 
 [Results on main](#verification-on-main) · [Changes since 0.4.1](#changes-since-upstream-041) · [Imaging guide](README.md#image-a-failing-drive-first-recommended) · [ext4 recovery guide](README.md#review-unverified-ext4-metadata-candidates) · [Remaining limits](#remaining-limits)
 
-## Stages F to J candidate
+## Verification on main
 
-The 22 December 2026 virtual-hardware candidate is separate from the
-verified main history below. It adds Linux native-sector alignment, USB
-transport qualification, kernel durable-write replay, and guarded local
-OpenZFS destination support. [Test procedures and limits](tests/imaging/README.md#stages-f-to-j-virtual-hardware-laboratory).
+### PR #14 verification
+
+The merge [`ef6e3c7`](https://github.com/ManethonSega/Unearth/commit/ef6e3c7df4df598973627f5b8215defbf3eb4251) retains the PR commit [`227901d`](https://github.com/ManethonSega/Unearth/commit/227901d1f4ad3fb4c0ecec6594785a6cae6abcca) in its ancestry and has the identical qualified tree `dfd9915d8705c56601024dcee072b604100822f7`. The virtual-hardware qualification below applies to this exact tree. It adds Linux native-sector alignment, USB transport qualification, kernel durable-write replay, and guarded local OpenZFS destination support. [Test procedures and limits](tests/imaging/README.md#stages-f-to-j-virtual-hardware-laboratory).
 
 | Stage | Local qualification |
 | --- | --- |
@@ -32,18 +31,27 @@ online and scrubbing reported 0 bytes repaired and 0 errors; the image
 still matched. Removing three members made the pool UNAVAIL with
 insufficient replicas and prevented import. No source bytes changed.
 
-The full local Rust suite passed **576 tests**, including the documentation
+The pre-merge full local Rust suite passed **576 tests**, including the documentation
 test, with zero failures or ignored tests. Formatting, stable Clippy,
 Rust 1.89 all-target checks and the optimized build passed. An independent
 data-protection review identified and closed pre-write destination checking,
 topology completeness and alias identity issues. The review also checked
-persistent ZFS output identity and native sector validation.
+persistent ZFS output identity and native sector validation. The separate post-merge formatting check and all **27 focused Linux imaging tests** passed, with zero failures or ignored tests.
+
+The following hosted checks ran on the exact merge commit. Counts overlap across suites and platforms.
+
+| Post-merge check | Evidence |
+| --- | --- |
+| [Linux CI](https://github.com/ManethonSega/Unearth/actions/runs/51043369581) | 575 instrumented tests passed, zero failed or ignored; format, Clippy and heap example checks passed. |
+| [Native Windows](https://github.com/ManethonSega/Unearth/actions/runs/51043369479/job/157596882108) | 577 stable Rust tests and 28 Rust 1.89 imaging tests passed, zero failed or ignored. Windows Clippy passed. |
+| [Windows storage](https://github.com/ManethonSega/Unearth/actions/runs/51043369479/job/157596881172) | exFAT, FAT32, ReFS and loopback SMB passed V3 copy, resume, tamper refusal, crash recovery and V2 compatibility. Guarded virtual disk imaging matched an independent hash and refused a writable disk. |
+| [ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/51043369496) | All 11 kernel-journal and 10 correlation cases passed. The wiped filename `journal.txt` and content matched in explicit inspection; intact and overwritten free extents were withheld by default. Reference-backed `Botein.txt` matched all 712 bytes and remained unverified. Ambiguous, allocated and erased controls produced no export. Source hashes stayed unchanged. The original metadata-only positive gate remains unmet; overwrite protection passed. |
+
+The [release workflow](https://github.com/ManethonSega/Unearth/actions/runs/51043369458) succeeded with publishing steps skipped because bot credentials are absent; no new binary release was produced.
 
 This does not qualify 4 TB sequential physical-media throughput or full
 logical-pool capacity, real USB bridge firmware, or physical power loss.
 Stage K was not started.
-
-## Verification on main
 
 ### PR #12 verification
 
@@ -67,7 +75,7 @@ The merge [`d9560f2`](https://github.com/ManethonSega/Unearth/commit/d9560f299ef
 
 ## Changes since upstream 0.4.1
 
-The baseline is [MarcelRoozekrans/Unearth 0.4.1](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686). It already had file carving, sparse imaging, retries, filesystem-aware recovery, journaled inode lookup, partition discovery, triage and an MCP server. The fork retains those capabilities. [Compare the baseline with PR #12](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...d9560f299ef8f97bded1b89c47fcf01941e92d6b).
+The baseline is [MarcelRoozekrans/Unearth 0.4.1](https://github.com/ManethonSega/Unearth/commit/8b307669b1292b6abdbbfadc22e7eed81b67e686). It already had file carving, sparse imaging, retries, filesystem-aware recovery, journaled inode lookup, partition discovery, triage and an MCP server. The fork retains those capabilities. [Compare the baseline with PR #14](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...ef6e3c7df4df598973627f5b8215defbf3eb4251).
 
 | Milestone | Changes in the fork |
 | --- | --- |
@@ -80,11 +88,12 @@ The baseline is [MarcelRoozekrans/Unearth 0.4.1](https://github.com/ManethonSega
 | [PR #9](https://github.com/ManethonSega/Unearth/pull/9) | Added incremental checkpoint records, alternating headers, compaction, private Unix images, guarded Linux SCSI resume, exclusive map ownership, summary protection and QEMU interruption and disk-swap tests. |
 | [PR #10](https://github.com/ManethonSega/Unearth/pull/10) and [PR #11](https://github.com/ManethonSega/Unearth/pull/11) | Added native Windows NTFS V3, file identity and sharing checks, write-through map replacement, Windows scan identity and path handling, MSVC CI and a summary of verified improvements on the homepage. |
 | [PR #12](https://github.com/ManethonSega/Unearth/pull/12) | Extended Windows storage support to removable and network volumes, checked 128-bit ReFS IDs, added guarded whole-disk imaging, migrated older scans including ZIP and OLE subtypes and closed the V2 timestamp collision. |
+| [PR #14](https://github.com/ManethonSega/Unearth/pull/14) | Validates native sector alignment, identifies healthy local ZFS members and stable dataset/pool GUIDs, and adds virtual USB, kernel durable-write replay and TrueNAS RAIDZ2 qualification fixtures. |
 
 **Build identity.** The package still identifies itself as `0.4.1`. The [installer](README.md#install-the-unearth-fork) builds the fork independently of Xel USB Importer. To reproduce the tested code on Linux or macOS from a trusted checkout, pin the merge commit.
 
 ```sh
-UNEARTH_REF=d9560f299ef8f97bded1b89c47fcf01941e92d6b sh install.sh
+UNEARTH_REF=ef6e3c7df4df598973627f5b8215defbf3eb4251 sh install.sh
 ```
 
 **Upstream maintenance.** The comparison also includes [later upstream changes](https://github.com/ManethonSega/Unearth/compare/8b307669b1292b6abdbbfadc22e7eed81b67e686...4a5e7b91217753a37ce7f3c6e1db34d709c8e28b) to dependencies, benchmarks, coverage reporting, release configuration and contributor guidance. These are separate from the fork's recovery changes.
@@ -277,7 +286,7 @@ These are historical results from the [first repair qualification](https://githu
 
 - An ext4 journal name depends on surviving, valid metadata for the file and a reachable directory. Verify exported content against a known original hash or another independent reference when available. An explicit inspection export can contain overwritten bytes.
 - File resume requires the original unchanged input and matching saved state. Windows can migrate valid V1 and legacy V2 carving checkpoints. A replay verifies the saved results but cannot establish the history of the entire disk. Whole-disk resume on Linux and Windows requires `--guarded-device` and an explicit map from the first run. Ordinary raw-device reads cannot resume.
-- Qualification covered generated images, public benchmarks and virtual disks. Hardware testing is still needed for physical USB adapters, actual power loss and full multi-terabyte copying. The Stages F to J candidate extends guarded Linux device resume to healthy local ZFS pools with provable independent physical member paths. Arbitrary RAID, layered and remote storage remain unqualified. The Windows disk tests use virtual media.
+- Qualification covered generated images, public benchmarks and virtual disks. Hardware testing is still needed for physical USB adapters, actual power loss and full multi-terabyte copying. PR #14 extends guarded Linux device resume to healthy local ZFS pools with provable independent physical member paths. The actual TrueNAS 25.10.2 storage stack passed its virtual tests; complete installed-appliance qualification remains outstanding. Arbitrary RAID, layered and remote storage remain unqualified. The Windows disk tests use virtual media.
 
 
 ## Metadata-only overwrite handling
