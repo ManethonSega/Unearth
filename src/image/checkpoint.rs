@@ -134,6 +134,63 @@ fn verify_map_owner(cp: &Checkpoint<'_>) -> Result<()> {
     Ok(())
 }
 
+// FAT timestamps can collide and Windows last-write times can be restored.
+// Both formats must match every committed readable byte. V2 has no hashes
+// covering unreadable sectors or redo journal. Check its zero fills and
+// uncopied tail before trusting sparse writes to leave them untouched.
+#[cfg(windows)]
+pub(super) fn verify_source_bytes(
+    cp: &Checkpoint<'_>,
+    mut out: &File,
+    pos: u64,
+    bad: &[(u64, u64)],
+    pending: Option<&[Pending]>,
+) -> Result<()> {
+    let mut source = cp
+        .windows_source
+        .as_ref()
+        .context("missing protected source")?;
+    let mut expected = vec![0; IMAGE_CHUNK];
+    let mut actual = vec![0; IMAGE_CHUNK];
+    let mut cursor = cp.start;
+    for &(stop, bad_len) in bad.iter().chain(std::iter::once(&(pos, cp.end - pos))) {
+        if cursor < stop {
+            source.seek(SeekFrom::Start(cursor))?;
+            out.seek(SeekFrom::Start(cursor - cp.start))?;
+        }
+        while cursor < stop {
+            let n = (stop - cursor).min(IMAGE_CHUNK as u64) as usize;
+            source.read_exact(&mut expected[..n])?;
+            out.read_exact(&mut actual[..n])?;
+            if actual[..n] != expected[..n] {
+                bail!("Windows source differs from the committed image");
+            }
+            cursor += n as u64;
+        }
+        if pending.is_none() && bad_len > 0 {
+            out.seek(SeekFrom::Start(stop - cp.start))?;
+            let mut remaining = bad_len;
+            while remaining > 0 {
+                let n = remaining.min(IMAGE_CHUNK as u64) as usize;
+                out.read_exact(&mut actual[..n])?;
+                if actual[..n].iter().any(|&byte| byte != 0) {
+                    bail!("saved v2 image has unexpected data in an unreadable or uncopied range");
+                }
+                remaining -= n as u64;
+            }
+        }
+        cursor = stop + bad_len;
+    }
+    for redo in pending.unwrap_or_default() {
+        source.seek(SeekFrom::Start(redo.offset))?;
+        source.read_exact(&mut actual[..redo.bytes.len()])?;
+        if actual[..redo.bytes.len()] != redo.bytes {
+            bail!("Windows source differs from pending retry data");
+        }
+    }
+    Ok(())
+}
+
 impl V3 {
     pub fn new(cp: &Checkpoint<'_>, out: &File) -> Result<Self> {
         Ok(Self {
@@ -317,47 +374,10 @@ impl V3 {
         }
         #[cfg(windows)]
         {
-            self.verify_source_bytes(cp, out)?;
+            verify_source_bytes(cp, out, self.pos, &self.bad, Some(&self.pending))?;
             verify_map_owner(cp)?;
         }
         cp.check_commit(out)?;
-        Ok(())
-    }
-
-    // NTFS last-write time can be restored. Compare the committed readable
-    // ranges with the protected source and check every outstanding redo byte.
-    #[cfg(windows)]
-    fn verify_source_bytes(&self, cp: &Checkpoint<'_>, mut out: &File) -> Result<()> {
-        let mut source = cp
-            .windows_source
-            .as_ref()
-            .context("missing protected source")?;
-        let mut expected = vec![0; IMAGE_CHUNK];
-        let mut actual = vec![0; IMAGE_CHUNK];
-        let mut cursor = self.start;
-        for &(stop, bad_len) in self.bad.iter().chain(std::iter::once(&(self.pos, 0))) {
-            if cursor < stop {
-                source.seek(SeekFrom::Start(cursor))?;
-                out.seek(SeekFrom::Start(cursor - self.start))?;
-            }
-            while cursor < stop {
-                let n = (stop - cursor).min(IMAGE_CHUNK as u64) as usize;
-                source.read_exact(&mut expected[..n])?;
-                out.read_exact(&mut actual[..n])?;
-                if actual[..n] != expected[..n] {
-                    bail!("Windows source differs from the committed image");
-                }
-                cursor += n as u64;
-            }
-            cursor = stop + bad_len;
-        }
-        for redo in &self.pending {
-            source.seek(SeekFrom::Start(redo.offset))?;
-            source.read_exact(&mut actual[..redo.bytes.len()])?;
-            if actual[..redo.bytes.len()] != redo.bytes {
-                bail!("Windows source differs from pending retry data");
-            }
-        }
         Ok(())
     }
 
@@ -868,6 +888,50 @@ mod tests {
         assert!(image(&source, &opts, &NoProgress).is_err());
         assert_eq!(fs::read(&output).unwrap(), [3; 4096]);
         assert_eq!(fs::read_to_string(&map).unwrap(), good);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v2_rejects_same_stamp_changes_to_data_holes_and_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("source");
+        let output = tmp.path().join("image");
+        let map = tmp.path().join("map");
+        fs::write(&input, [1; 8192]).unwrap();
+        let source = Source::open(&input).unwrap();
+        let stamp = file_stamp(source.file()).unwrap();
+        let opts = ImageOptions {
+            output: output.clone(),
+            map: Some(map.clone()),
+            start: 4096,
+            resume: true,
+            ..Default::default()
+        };
+        let mut good = [0; 4096];
+        good[..1024].fill(1);
+        good[1536..2048].fill(1);
+        for offset in [0, 1024, 3072] {
+            fs::write(&output, good).unwrap();
+            let original = File::open(&output).unwrap();
+            let modified = original.metadata().unwrap().modified().unwrap();
+            let id = file_stamp(&original).unwrap();
+            let saved = format!("{MAP_HEADER}\nsource {stamp}\noutput {id}\nstart 4096\nend 8192\npos 6144\nbad 5120 512\n");
+            fs::write(&map, &saved).unwrap();
+            let mut changed = good;
+            changed[offset] = 9;
+            fs::write(&output, changed).unwrap();
+            File::options()
+                .write(true)
+                .open(&output)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            assert_eq!(file_stamp(&original).unwrap(), id);
+            drop(original);
+            assert!(image(&source, &opts, &NoProgress).is_err());
+            assert_eq!(fs::read(&output).unwrap(), changed);
+            assert_eq!(fs::read_to_string(&map).unwrap(), saved);
+        }
     }
 
     #[test]

@@ -174,24 +174,30 @@ fn scan_until(
         let checkpoint = checkpoint
             .as_ref()
             .context("resume requires a scan checkpoint")?;
-        let (saved, legacy) = checkpoint.load(base_start, scan_end, &opts.output_dir)?;
-        if legacy {
-            // Validate the old key, every saved export and a read-only replay
-            // before publishing a key bound to the current file identity.
+        let text = fs::read_to_string(checkpoint.path)
+            .with_context(|| format!("reading scan checkpoint {}", checkpoint.path.display()))?;
+        let replay = |stop, limit| {
             let mut preview = opts.clone();
             preview.resume = false;
             preview.dry_run = true;
             preview.checkpoint = None;
-            preview.max_files = None;
-            let replay = scan_until(
-                source,
-                active,
-                &preview,
-                progress,
-                seen.clone(),
-                Some(saved.pos),
-            )?;
-            saved.verify_replay(&replay, opts.dedup)?;
+            preview.max_files = limit;
+            scan_until(source, active, &preview, progress, seen.clone(), Some(stop))
+        };
+        let (saved, migrate) = if cfg!(windows) && text.starts_with(V1_HEADER) {
+            (
+                rebuild_v1(&text, base_start, scan_end, opts.dedup, replay)?,
+                true,
+            )
+        } else {
+            let (saved, legacy) = checkpoint.load(&text, base_start, scan_end)?;
+            if legacy {
+                saved.verify_replay(&replay(saved.pos, None)?, opts.dedup)?;
+            }
+            (saved, legacy)
+        };
+        saved.verify_exports(&opts.output_dir)?;
+        if migrate {
             if progress.cancelled() {
                 anyhow::bail!("scan checkpoint migration cancelled");
             }
@@ -281,7 +287,9 @@ fn scan_until(
                                 }
                                 if let Some(max) = opts.max_files {
                                     if stats.files_recovered >= max {
-                                        progress.finish(stats.bytes_scanned);
+                                        if replay_stop.is_none() {
+                                            progress.finish(stats.bytes_scanned);
+                                        }
                                         if let Some(checkpoint) = &checkpoint {
                                             let next = magic_abs.saturating_add(1);
                                             checkpoint.save(
@@ -344,6 +352,17 @@ struct LoadedCheckpoint {
 }
 
 impl LoadedCheckpoint {
+    fn verify_exports(&self, output: &std::path::Path) -> Result<()> {
+        let output = fs::canonicalize(output)?;
+        for file in &self.stats.files {
+            let path = fs::canonicalize(output.join(&file.name))?;
+            if !path.starts_with(&output) || !file_matches(&path, file.size, file.sha256)? {
+                anyhow::bail!("saved scan output no longer matches the checkpoint");
+            }
+        }
+        Ok(())
+    }
+
     fn verify_replay(&self, replay: &Self, dedup: bool) -> Result<()> {
         let saved = &self.stats;
         let actual = &replay.stats;
@@ -361,6 +380,104 @@ impl LoadedCheckpoint {
             anyhow::bail!("legacy checkpoint differs from read-only source replay");
         }
         Ok(())
+    }
+}
+
+// V1 had neither a source stamp nor a checksum. Only use its cursor and
+// count to bound a replay. Reconstruct every record, including filenames,
+// from the selected input before opening any export named by the checkpoint.
+const V1_HEADER: &str = "# unearth scan checkpoint v1\n";
+
+fn rebuild_v1(
+    text: &str,
+    start: u64,
+    end: u64,
+    dedup: bool,
+    replay: impl Fn(u64, Option<u64>) -> Result<LoadedCheckpoint>,
+) -> Result<LoadedCheckpoint> {
+    let mut fields = text
+        .strip_prefix(V1_HEADER)
+        .context("missing v1 header")?
+        .lines();
+    let mut field = |key| -> Result<u64> {
+        Ok(fields
+            .next()
+            .and_then(|line| line.strip_prefix(key))
+            .context("incomplete v1 scan checkpoint")?
+            .parse()?)
+    };
+    let pos = field("pos ")?;
+    if !(start..=end).contains(&pos) || field("end ")? != end {
+        anyhow::bail!("v1 scan range differs from the selected input");
+    }
+    field("skip_until ")?;
+    let count = field("files ")?;
+    let mut state = replay(pos, None)?;
+    if state.pos != pos {
+        anyhow::bail!("incomplete v1 replay");
+    }
+    // Old --max-files jobs wrote the chunk start even after exporting a
+    // file inside it. Reproduce the stop and retain the precise next offset.
+    if state.stats.files_recovered < count {
+        let bound = pos.saturating_add(SCAN_CHUNK as u64).min(end);
+        state = replay(bound, Some(count))?;
+        if state.pos <= pos || state.pos > bound {
+            anyhow::bail!("invalid v1 stop");
+        }
+    }
+    let mut expected = format!("{V1_HEADER}pos {pos}\nend {end}\n");
+    append_scan_state(
+        &mut expected,
+        state.skip_until,
+        &state.stats,
+        &state.seen,
+        dedup,
+    );
+    // Only the hash set's iteration order can differ between processes.
+    fn ordered(input: &str) -> Vec<&str> {
+        let mut lines: Vec<_> = input.split_inclusive('\n').collect();
+        let hashes = lines
+            .iter()
+            .skip(8)
+            .take_while(|line| line.starts_with("seen "))
+            .count();
+        if hashes > 1 {
+            lines[8..8 + hashes].sort_unstable();
+        }
+        lines
+    }
+    if ordered(text) != ordered(&expected) {
+        anyhow::bail!("v1 checkpoint differs from read-only source replay");
+    }
+    Ok(state)
+}
+
+fn append_scan_state(
+    s: &mut String,
+    skip_until: u64,
+    stats: &CarveStats,
+    seen: &HashSet<[u8; 32]>,
+    dedup: bool,
+) {
+    s.push_str(&format!("skip_until {skip_until}\n"));
+    s.push_str(&format!("files {}\n", stats.files_recovered));
+    s.push_str(&format!("bytes {}\n", stats.bytes_recovered));
+    s.push_str(&format!("rejected {}\n", stats.rejected));
+    s.push_str(&format!("duplicates {}\n", stats.duplicates));
+    if dedup {
+        for h in seen {
+            s.push_str(&format!("seen {}\n", crate::hash::to_hex(h)));
+        }
+    }
+    for f in &stats.files {
+        s.push_str(&format!(
+            "file {} {} {} {} {}\n",
+            f.ext,
+            f.offset,
+            f.size,
+            crate::hash::to_hex(&f.sha256),
+            f.name
+        ));
     }
 }
 
@@ -430,40 +547,13 @@ impl<'a> ScanCheckpoint<'a> {
             anyhow::bail!("source changed during scan");
         }
         let mut s = format!("{CHECKPOINT_HEADER}\nkey {}\npos {pos}\n", self.key);
-        s.push_str(&format!("skip_until {skip_until}\n"));
-        s.push_str(&format!("files {}\n", stats.files_recovered));
-        s.push_str(&format!("bytes {}\n", stats.bytes_recovered));
-        s.push_str(&format!("rejected {}\n", stats.rejected));
-        s.push_str(&format!("duplicates {}\n", stats.duplicates));
-        if dedup {
-            for h in seen {
-                s.push_str(&format!("seen {}\n", crate::hash::to_hex(h)));
-            }
-        }
-        for f in &stats.files {
-            s.push_str(&format!(
-                "file {} {} {} {} {}\n",
-                f.ext,
-                f.offset,
-                f.size,
-                crate::hash::to_hex(&f.sha256),
-                f.name
-            ));
-        }
-
+        append_scan_state(&mut s, skip_until, stats, seen, dedup);
         let checksum = crate::hash::to_hex(&crate::hash::digest(s.as_bytes()));
         s.push_str(&format!("checksum {checksum}\n"));
         self.source.write_sidecar(self.path, s.as_bytes())
     }
 
-    fn load(
-        &self,
-        start: u64,
-        end: u64,
-        output: &std::path::Path,
-    ) -> Result<(LoadedCheckpoint, bool)> {
-        let text = fs::read_to_string(self.path)
-            .with_context(|| format!("reading scan checkpoint {}", self.path.display()))?;
+    fn load(&self, text: &str, start: u64, end: u64) -> Result<(LoadedCheckpoint, bool)> {
         let (body, checksum) = text
             .rsplit_once("checksum ")
             .context("incomplete scan checkpoint")?;
@@ -489,13 +579,6 @@ impl<'a> ScanCheckpoint<'a> {
             || saved.stats.files_recovered != saved.stats.files.len() as u64
         {
             anyhow::bail!("invalid scan checkpoint progress");
-        }
-        let output = fs::canonicalize(output)?;
-        for file in &saved.stats.files {
-            let path = fs::canonicalize(output.join(&file.name))?;
-            if !path.starts_with(&output) || !file_matches(&path, file.size, file.sha256)? {
-                anyhow::bail!("saved scan output no longer matches the checkpoint");
-            }
         }
         Ok((saved, legacy))
     }

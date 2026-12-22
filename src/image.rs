@@ -358,6 +358,11 @@ fn image_inner<S: BlockSource>(
             {
                 bail!("image map does not match the source or the saved output");
             }
+            #[cfg(windows)]
+            {
+                checkpoint::verify_source_bytes(&checkpoint, &out, saved.pos, &saved.bad, None)?;
+                checkpoint.check(&out)?;
+            }
             (saved.pos, saved.bad)
         }
     } else {

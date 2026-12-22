@@ -105,3 +105,6 @@ compares an 8 MiB disk range against an independent SHA-256 before and
 after resume. The native scan test recreates the old Windows key, rejects
 a different same-stamp input, cancellation and a changed export, then migrates a valid
 partial checkpoint without replacing the original export.
+A separate V1 test recreates the original chunk-start cursor after a
+file-count stop. It checks refusal of traversal names, altered digests,
+a truncated record and a mismatched range before a successful migration.

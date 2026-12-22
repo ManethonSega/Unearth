@@ -246,3 +246,49 @@ fn legacy_checkpoint_is_replayed_before_migration() {
     .is_err());
     assert_eq!(fs::read_to_string(&checkpoint).unwrap(), upgraded);
 }
+
+#[cfg(windows)]
+#[test]
+fn original_v1_chunk_start_is_reconstructed_from_the_manifest() {
+    use std::fs;
+    use unearth::hash::{digest, to_hex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.img");
+    let out = dir.path().join("out");
+    let checkpoint = dir.path().join("old.chk");
+    fs::create_dir(&out).unwrap();
+    let first = common::jpeg(&[71; 1000]);
+    let second = common::jpeg(&[72; 1000]);
+    let mut image = vec![0; 32768];
+    image[512..512 + first.len()].copy_from_slice(&first);
+    image[16384..16384 + second.len()].copy_from_slice(&second);
+    fs::write(&input, &image).unwrap();
+    let source = Source::open(&input).unwrap();
+    let name = "00000000_0x00000000000200.jpg";
+    fs::write(out.join(name), &first).unwrap();
+    let n = first.len();
+    let sha = to_hex(&digest(&first));
+    let old = format!("# unearth scan checkpoint v1\npos 0\nend 32768\nskip_until {}\nfiles 1\nbytes {n}\nrejected 0\nduplicates 0\nfile jpg 512 {n} {sha} {name}\n",512+n);
+    let options = opts(&out, &checkpoint, true);
+    for invalid in [
+        old.replace(name, "../input.img"),
+        old.replace("end 32768", "end 99999"),
+        old.replace(&sha, &"0".repeat(64)),
+        old.trim_end().to_owned(),
+    ] {
+        fs::write(&checkpoint, &invalid).unwrap();
+        assert!(carver::carve(&source, &all_sigs(), &options, &NoProgress).is_err());
+        assert_eq!(fs::read_to_string(&checkpoint).unwrap(), invalid);
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    }
+    fs::write(&checkpoint, old).unwrap();
+    let resumed = carver::carve(&source, &all_sigs(), &options, &NoProgress).unwrap();
+    assert_eq!(resumed.files_recovered, 2);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+    assert_eq!(fs::read(out.join(&resumed.files[1].name)).unwrap(), second);
+    assert_eq!(fs::read(input).unwrap(), image);
+    assert!(fs::read_to_string(checkpoint)
+        .unwrap()
+        .starts_with("# unearth scan checkpoint v2\nkey "));
+}

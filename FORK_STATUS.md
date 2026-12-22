@@ -64,10 +64,12 @@ already read-only non-system disk. The CLI checks geometry and fingerprints.
 See [usage](README.md#image-a-failing-drive-first-recommended) and
 [Windows verification](tests/imaging/README.md#native-windows).
 
-Older Windows v2 carving checkpoints migrate on `--resume` after export
+Windows V1 and older V2 carving checkpoints migrate on `--resume` after export
 validation and a read-only replay of saved progress. The upgraded scan key
 binds the canonical path, volume serial and file ID. V2 imaging maps retain
-their existing format and validation. MCP test requests JSON-encode Windows paths.
+their existing format and stamp validation. Windows also checks actual
+committed bytes, zero fills and the unwritten tail to catch timestamp
+collisions on FAT32 and exFAT. MCP test requests JSON-encode Windows paths.
 The historical PR #8 results below predate these changes.
 
 ## PR #8 crash resume and Unicode

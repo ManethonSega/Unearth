@@ -37,9 +37,9 @@ function Test-Image([string]$root, [string]$kind) {
     try {
         $env:TEMP = $root
         $env:TMP = $root
-        $checks = & ($tests[0]) --exact image::checkpoint::tests::abrupt_copy_before_and_after_periodic_checkpoint image::checkpoint::tests::v2_unchanged_resume_and_stale_v2_rejection
+        $checks = & ($tests[0]) --exact image::checkpoint::tests::v2_rejects_same_stamp_changes_to_data_holes_and_tail image::checkpoint::tests::abrupt_copy_before_and_after_periodic_checkpoint image::checkpoint::tests::v2_unchanged_resume_and_stale_v2_rejection
         $checks | Write-Host
-        if ($LASTEXITCODE -or !($checks -match 'test result: ok. 2 passed')) { throw "$kind crash or V2 failure" }
+        if ($LASTEXITCODE -or !($checks -match 'test result: ok. 3 passed')) { throw "$kind crash or V2 failure" }
         Write-Host "PASS $kind crash recovery and v2 compatibility"
     } finally {
         $env:TEMP = $oldTemp
