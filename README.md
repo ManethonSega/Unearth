@@ -37,13 +37,27 @@ New opt-in laboratory tests extend the earlier virtual limits. Full-span
 Five USB fault controls, five storage-crash controls, and a 4 TB-member
 RAIDZ2 replacement, resilver and checksum-repair exercise passed. The source
 remained unchanged. A stronger K.1 evidence check also validated coverage
-and checksum of the 32-span V3 checkpoint on the 2 GiB control. The virtual qualification
-scope is closed by maintainer approval. The full 4 TB logical traversal and
+and checksum of the 32-span V3 checkpoint on the 2 GiB control. The virtual
+qualification scope is closed by maintainer approval. The full 4 TB logical traversal and
 installed TrueNAS appliance tests were explicitly deferred, not passed; only
 the appliance fixture, command plan and resource preflight were verified.
 No physical hardware tests were started, and runtime Rust code is unchanged.
 
-[Procedures and evidence](tests/imaging/STAGE_K_V.md)
+**Post-merge verification, 22 December 2026:** [PR #16](https://github.com/ManethonSega/Unearth/pull/16)
+is merged at [`6d2efb2`](https://github.com/ManethonSega/Unearth/commit/6d2efb2203955f4cc893253993928c07be16c091).
+[Linux](https://github.com/ManethonSega/Unearth/actions/runs/51064608030)
+passed 575 instrumented Rust tests, plus formatting and lint checks;
+[Windows](https://github.com/ManethonSega/Unearth/actions/runs/51064607807)
+passed 577 stable tests, 28 Rust 1.89 imaging tests and virtual storage/SMB;
+[ext4](https://github.com/ManethonSega/Unearth/actions/runs/51064607790)
+passed 11 journal and 10 correlation cases. All Rust test runs reported
+zero failed or ignored tests (counts overlap). The metadata-only `Botein.txt`
+positive gate remains unmet; the reference-backed candidate is byte-exact
+and unverified. Codecov's non-gating upload was rejected (repository not
+found); the release workflow succeeded with publishing skipped because bot
+credentials are unavailable. No new release was produced.
+
+[Procedures and evidence](tests/imaging/STAGE_K_V.md) · [Verification on main](FORK_STATUS.md#pr-16-verification)
 
 ## Earlier Windows improvements
 

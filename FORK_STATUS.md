@@ -35,6 +35,27 @@ metadata-only `Botein.txt` positive gate remains unmet as documented below.
 
 ## Verification on main
 
+### PR #16 verification
+
+Merge [`6d2efb2`](https://github.com/ManethonSega/Unearth/commit/6d2efb2203955f4cc893253993928c07be16c091)
+preserves the approved head `750a1b94a1a35fd142c8195d0be47ea406346337` in its
+ancestry and exactly matches its tree `ddda14982075bc2464af0cd9eda1cad1349f4204`.
+Runtime Rust, Cargo files and workflows are unchanged from the prior main
+revision. The six focused Python evidence and fixture tests passed before
+merge. On 22 December 2026 all four post-merge workflows completed successfully.
+
+| Check on the exact merge commit | Evidence |
+| --- | --- |
+| [Linux CI](https://github.com/ManethonSega/Unearth/actions/runs/51064608030) | 575 instrumented Rust tests passed, zero failed or ignored. Formatting, Clippy and heap-example checks passed. Codecov coverage was generated but its non-gating upload was rejected with `Repository not found`. |
+| [Native Windows](https://github.com/ManethonSega/Unearth/actions/runs/51064607807/job/157669355380) | 577 stable Rust tests plus 28 Rust 1.89 imaging tests passed, zero failed or ignored; Windows lint passed. Counts overlap across toolchains. |
+| [Windows storage](https://github.com/ManethonSega/Unearth/actions/runs/51064607807/job/157669355909) | exFAT, FAT32, ReFS and loopback SMB passed V3 copy/resume, tamper refusal, crash recovery and V2 compatibility. Guarded virtual disk independent hash and writable-disk refusal passed. |
+| [ext4 qualification](https://github.com/ManethonSega/Unearth/actions/runs/51064607790) | 11 kernel-journal and 10 correlation cases passed. Sources remained unchanged. Default export refused intact and overwritten unverified free extents. Reference-backed `Botein.txt` matched the expected SHA-256 for 712 bytes and remained unverified. The original metadata-only positive gate is still unmet; overwrite protection passed. |
+| [Release workflow](https://github.com/ManethonSega/Unearth/actions/runs/51064607852) | Successful workflow; publishing steps skipped because release-bot credentials are absent. No new binary release was produced. |
+
+The cloud-dependent full 4 TB traversal and installed TrueNAS appliance
+checks remain deferred by maintainer approval and are not qualified by CI.
+Stage K-P was not started.
+
 ### PR #14 verification
 
 The merge [`ef6e3c7`](https://github.com/ManethonSega/Unearth/commit/ef6e3c7df4df598973627f5b8215defbf3eb4251) retains the PR commit [`227901d`](https://github.com/ManethonSega/Unearth/commit/227901d1f4ad3fb4c0ecec6594785a6cae6abcca) in its ancestry and has the identical qualified tree `dfd9915d8705c56601024dcee072b604100822f7`. The virtual-hardware qualification below applies to this exact tree. It adds Linux native-sector alignment, USB transport qualification, kernel durable-write replay, and guarded local OpenZFS destination support. [Test procedures and limits](tests/imaging/README.md#stages-f-to-j-virtual-hardware-laboratory).
